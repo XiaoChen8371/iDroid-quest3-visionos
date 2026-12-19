@@ -109,8 +109,11 @@ const Entry kEntries[] = {
     {"kern.secure_kernel", {0}, [] { return i32(1); }},
     // Without a controller bluetoothd would exit on chip boot failure and
     // launchd would restart it forever. In a VM it stays up, idle (#1128).
+    // On visionOS, wakeboardd uses this value to select the virtual HMD compositor.
     {"kern.hv_vmm_present", {0}, [] {
-      return i32(identity::ios() && bluetooth::daemon(g_exe_path) && !bluetooth::socket_path);
+      return i32(((identity::ios() || identity::vision()) && bluetooth::daemon(g_exe_path) &&
+                  !bluetooth::socket_path) ||
+                 (identity::vision() && strcmp(g_exe_path, "/usr/libexec/wakeboardd") == 0));
     }},
     {"kern.willshutdown", {0}, [] { return i32(0); }},
     {"kern.development", {0}, [] { return i32(0); }},

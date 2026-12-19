@@ -357,9 +357,10 @@ bool emulate(ucontext_t* uc) {
     m.pc += 4;
     return true;
   }
-  // PACGA where fwprep found the host's cores to disagree on it: UDF #(1<<15 | m<<10 | n<<5 | d), in
-  // the shared cache alone (tools/fwprep/cache.go: Options.SoftPacga).
-  if (pacga::is_soft_pacga(insn) && m.pc >= vm::kSharedRegionBase && m.pc < vm::kAllocHint) {
+  // fwprep marks the shared cache and the loader marks other Mach-O code when
+  // the host lacks PACG. Both use the same software instruction implementation.
+  if (pacga::is_soft_pacga(insn) &&
+      ((m.pc >= vm::kSharedRegionBase && m.pc < vm::kAllocHint) || g_generic_pac)) {
     const uint64_t site = m.pc;
     generic_pac(m, (insn >> 10) & 31, (insn >> 5) & 31, insn & 31);
     if (pacga_stubs()) loader::patch_pacga(site, insn);

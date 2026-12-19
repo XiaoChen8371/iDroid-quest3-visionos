@@ -66,8 +66,13 @@ static int ask_cores(struct answer* out) {
 */
 import "C"
 
-// pacgaByCore asks each core this process may run on. Empty where that fails.
+// pacgaByCore asks each core this process may run on. Empty where the host does not advertise
+// HWCAP_PACG (running PACGA on firmware without it can fault outside EL1, e.g. Quest 3 resets
+// immediately) or where probing fails.
 func pacgaByCore() []coreCode {
+	if !hostHWCap(hwcapPACG) {
+		return nil
+	}
 	var got [C.kCores]C.struct_answer
 	if C.ask_cores(&got[0]) != 0 {
 		return nil

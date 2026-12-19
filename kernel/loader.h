@@ -35,10 +35,11 @@ void map_shared_cache(const char* guest_dir);
 // remaps the writable subcache data segments; otherwise performs a full vm::reset +
 // map_shared_cache.
 void reset_and_map_shared_cache(const char* guest_dir);
-// A PACGA in the shared cache's code that trapped (a host without FEAT_PAuth, which
-// ikernel then emulates): rewrites it to a branch into a stub that computes the same code
-// without a signal (kernel/pacga.h). Called from the SIGILL handler; does nothing where no
-// stub region is in reach, the site is not the cache's code, or another thread is patching.
+// A PACGA (or its UDF soft-pacga placeholder) in the shared cache's code that trapped (a host
+// without FEAT_PAuth, which ikernel then emulates): rewrites it to a branch into a stub that
+// computes the same code without a signal (kernel/pacga.h). Called from the SIGILL handler; does
+// nothing where no stub region is in reach, the site is not the cache's code, or another thread
+// is patching.
 void patch_pacga(uint64_t site, uint32_t insn);
 // True when `insn` at `site` in the shared cache's code is a `B` into a published PACGA
 // stub (another thread rewrote the PACGA after this thread trapped on it).
@@ -58,6 +59,9 @@ struct Image {
 int map_dylinker(const char* guest_path, Image* out);
 // Rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in a writable code range.
 void rewrite_tpidrro(uint64_t addr, uint64_t len);
+// Rewrites PACGA to the soft-pacga UDF in every instruction section of a writable Mach-O image
+// (excluding libcorecrypto.dylib) on hosts without HWCAP_PACG.
+void rewrite_soft_pacga(uint64_t addr, uint64_t len);
 // Maps a thin or fat arm64/arm64e MH_EXECUTE. Returns 0 or a Darwin errno.
 int map_executable(const char* guest_path, Image* out);
 

@@ -56,25 +56,27 @@ func TestHostOptions(t *testing.T) {
 		}
 	}
 	for _, c := range []struct {
-		name    string
-		goos    string
-		goarch  string
-		hwcap   func(uint64) bool
-		ldar    bool
-		noPauth bool
-		noLse2  bool
+		name      string
+		goos      string
+		goarch    string
+		hwcap     func(uint64) bool
+		ldar      bool
+		noPauth   bool
+		noLse2    bool
+		softPacga bool
 	}{
-		{"Android without RCpc, PAuth or LSE2", "android", "arm64", hw(), true, true, true},
-		{"Android with all", "android", "arm64", hw(hwcapLRCPC, hwcapPACA, hwcapUSCAT), false, false, false},
-		{"Android without RCpc", "android", "arm64", hw(hwcapPACA, hwcapUSCAT), true, false, false},
-		{"Android without PAuth", "android", "arm64", hw(hwcapLRCPC, hwcapUSCAT), false, true, false},
-		{"Android without LSE2", "android", "arm64", hw(hwcapLRCPC, hwcapPACA), false, false, true},
-		{"Linux without RCpc, PAuth or LSE2", "linux", "arm64", hw(), true, true, true},
-		{"a Mac: the defaults", "darwin", "arm64", hw(), false, false, false},
-		{"not arm64", "android", "386", hw(), false, false, false},
+		{"Android without RCpc, PAuth, LSE2 or PACG", "android", "arm64", hw(), true, true, true, true},
+		{"Android with all", "android", "arm64", hw(hwcapLRCPC, hwcapPACA, hwcapPACG, hwcapUSCAT), false, false, false, false},
+		{"Android without RCpc", "android", "arm64", hw(hwcapPACA, hwcapPACG, hwcapUSCAT), true, false, false, false},
+		{"Android without PAuth", "android", "arm64", hw(hwcapLRCPC, hwcapPACG, hwcapUSCAT), false, true, false, false},
+		{"Android without PACG", "android", "arm64", hw(hwcapLRCPC, hwcapPACA, hwcapUSCAT), false, false, false, true},
+		{"Android without LSE2", "android", "arm64", hw(hwcapLRCPC, hwcapPACA, hwcapPACG), false, false, true, false},
+		{"Linux without RCpc, PAuth, LSE2 or PACG", "linux", "arm64", hw(), true, true, true, true},
+		{"a Mac: the defaults", "darwin", "arm64", hw(), false, false, false, false},
+		{"not arm64", "android", "386", hw(), false, false, false, false},
 	} {
 		got := hostOptions(c.goos, c.goarch, c.hwcap)
-		if want := (Options{Ldar: c.ldar, NoPauth: c.noPauth, NoLse2: c.noLse2}); got != want {
+		if want := (Options{Ldar: c.ldar, NoPauth: c.noPauth, NoLse2: c.noLse2, SoftPacga: c.softPacga}); got != want {
 			t.Errorf("%s: got %+v, want %+v", c.name, got, want)
 		}
 	}
@@ -900,11 +902,11 @@ func TestCoresDiffer(t *testing.T) {
 	}
 }
 
-// Every core this test may use answers, one way or the other (on an arm64 Linux or Android).
+// Every core this test may use answers, one way or the other (on an arm64 Linux or Android with HWCAP_PACG).
 func TestPacgaByCore(t *testing.T) {
 	cores := pacgaByCore()
 	t.Logf("PACGA: %q", describeCores(cores))
-	if want := runtime.GOARCH == "arm64" && runtime.GOOS != "darwin"; want != (len(cores) > 0) {
+	if want := runtime.GOARCH == "arm64" && runtime.GOOS != "darwin" && hostHWCap(hwcapPACG); want != (len(cores) > 0) {
 		t.Errorf("%d cores answered on %s/%s", len(cores), runtime.GOOS, runtime.GOARCH)
 	}
 }
@@ -1004,6 +1006,31 @@ func TestRefreshSoftPacga(t *testing.T) {
 	}
 	if got := at("dyld_shared_cache_arm64e.01", 0x1000); got != pacgaInsn {
 		t.Errorf("done again though stamped: %#08x", got)
+	}
+	// On a host without HWCAP_PACG: cores() is never called, and every image (except corecrypto) is rewritten.
+	if err := os.Remove(stamp); err != nil {
+		t.Fatal(err)
+	}
+	file("dyld_shared_cache_arm64e.02", "/usr/lib/libother.dylib")
+	file("dyld_shared_cache_arm64e.03", "/usr/lib/system/libcorecrypto.dylib")
+	probed := false
+	if err := refreshSoftPacgaForHost(root, true, func() []coreCode { probed = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if probed {
+		t.Errorf("called cores() on a host without PACG")
+	}
+	if got := at("dyld_shared_cache_arm64e.01", 0x1000); got != udfInsn {
+		t.Errorf("libobjc's PACGA is %#08x, want %#08x", got, udfInsn)
+	}
+	if got := at("dyld_shared_cache_arm64e.02", 0x1000); got != udfInsn {
+		t.Errorf("non-listed image's PACGA is %#08x, want %#08x", got, udfInsn)
+	}
+	if got := at("dyld_shared_cache_arm64e.02", 0x2000); got != pacgaInsn {
+		t.Errorf("data word changed: %#08x", got)
+	}
+	if got := at("dyld_shared_cache_arm64e.03", 0x1000); got != pacgaInsn {
+		t.Errorf("libcorecrypto's PACGA changed: %#08x", got)
 	}
 }
 

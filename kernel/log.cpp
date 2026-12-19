@@ -67,7 +67,7 @@ bool is_log_file(int fd, const char* path) {
 }
 
 void vlogf(const char* fmt, va_list ap) {
-  char buf[4608];
+  char buf[16384];
   int n = vsnprintf(buf, sizeof buf - 1, fmt, ap);
   if (n < 0) return;
   if (n > static_cast<int>(sizeof buf) - 2) n = sizeof buf - 2;

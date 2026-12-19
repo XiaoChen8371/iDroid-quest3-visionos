@@ -1090,6 +1090,26 @@ int main() {
       const uint64_t a[6] = {of, which};
       return static_cast<uint32_t>(iosurface::trap(9, a));
     };
+    auto push_u32 = [](std::string& s, uint32_t w) {
+      s.append(reinterpret_cast<const char*>(&w), 4);
+    };
+    auto push_str_tok = [&](std::string& s, uint32_t type, bool end, const char* text) {
+      size_t n = strlen(text) + 1;
+      push_u32(s, (end ? 0x80000000u : 0u) | (type << 24) | static_cast<uint32_t>(n));
+      s.append(text, n);
+      while (s.size() & 3u) s.push_back('\0');
+    };
+    auto kv_hdr = [](uint32_t surf_id) {
+      std::string s(12, '\0');
+      memcpy(s.data(), &surf_id, 4);
+      return s;
+    };
+    auto kv_get = [&](uint32_t surf_id, const char* key, std::vector<uint8_t>& reply) {
+      std::string arg = kv_hdr(surf_id);
+      arg.append(key, strlen(key) + 1);
+      reply.clear();
+      return iosurface::method(10, {}, arg, nullptr, out, reply);
+    };
     if (state) {
       const auto* at = reinterpret_cast<const uint8_t*>(state + 0x34);  // where clients read them
       check(set(1, 0x4000 | 0x8) == 0 && at[100] == 1 && at[56] == 1, "attachments set on a surface are in its state page");
@@ -1100,26 +1120,6 @@ int main() {
 
       // Key-value attachments (selectors 9, 10, 11) coexist with bulk attachments (method 27 / trap 9)
       // and clean up ios-<id>-kv when the surface's last reference is dropped.
-      auto push_u32 = [](std::string& s, uint32_t w) {
-        s.append(reinterpret_cast<const char*>(&w), 4);
-      };
-      auto push_str_tok = [&](std::string& s, uint32_t type, bool end, const char* text) {
-        size_t n = strlen(text) + 1;
-        push_u32(s, (end ? 0x80000000u : 0u) | (type << 24) | static_cast<uint32_t>(n));
-        s.append(text, n);
-        while (s.size() & 3u) s.push_back('\0');
-      };
-      auto kv_hdr = [&](uint32_t surf_id) {
-        std::string s(12, '\0');
-        memcpy(s.data(), &surf_id, 4);
-        return s;
-      };
-      auto kv_get = [&](uint32_t surf_id, const char* key, std::vector<uint8_t>& reply) {
-        std::string arg = kv_hdr(surf_id);
-        arg.append(key, strlen(key) + 1);
-        reply.clear();
-        return iosurface::method(10, {}, arg, nullptr, out, reply);
-      };
       auto kv_remove = [&](uint32_t surf_id, const char* key, std::vector<uint8_t>& reply) {
         std::string arg = kv_hdr(surf_id);
         arg.append(key, strlen(key) + 1);
@@ -1225,6 +1225,78 @@ int main() {
 
       const uint64_t a[6] = {id};
       iosurface::trap(5, a);  // its last reference, and its files (ios-<id> and ios-<id>-kv)
+    }
+
+    // Creation dictionary keys outside the geometry/setup set (such as kMetalRegistryID used by
+    // MTLSharedTextureHandle initWithIOSurface:label:) are persisted immediately at create time.
+    {
+      iosurface::Props p{};
+      p.bytes_per_element = 1;
+      p.alloc_size = 4096;
+      std::string create_dict;
+      auto push_u64 = [](std::string& s, uint64_t v) {
+        s.append(reinterpret_cast<const char*>(&v), 8);
+      };
+      push_u32(create_dict, 0x000000d3u);
+      push_u32(create_dict, 0x80000000u | (1u << 24) | 4u);
+      push_str_tok(create_dict, 8, false, "IOSurfaceBytesPerElement");
+      push_u32(create_dict, (4u << 24) | 32u);
+      push_u64(create_dict, 1);
+      push_str_tok(create_dict, 8, false, "IOSurfaceName");
+      push_str_tok(create_dict, 9, false, "reims-graphics");
+      push_str_tok(create_dict, 8, false, "IOSurfaceAllocSize");
+      push_u32(create_dict, (4u << 24) | 32u);
+      push_u64(create_dict, 4096);
+      push_str_tok(create_dict, 8, false, "kMetalRegistryID");
+      push_u32(create_dict, 0x80000000u | (4u << 24) | 64u);
+      const uint64_t want_rid = 0x1000003e8ull;
+      push_u64(create_dict, want_rid);
+
+      std::vector<uint8_t> made, reply;
+      check(iosurface::method(0, {}, create_dict, &p, out, made) == 0 && made.size() >= 0x1c,
+            "create surface with kMetalRegistryID in creation dict");
+      if (made.size() >= 0x1c) {
+        uint64_t st_addr = 0;
+        uint32_t cid = 0;
+        memcpy(&st_addr, made.data() + 0x08, 8);
+        memcpy(&cid, made.data() + 0x18, 4);
+        auto st_w = [&](uint64_t off) {
+          uint32_t w = 0;
+          memcpy(&w, reinterpret_cast<const void*>(st_addr + off), 4);
+          return w;
+        };
+        check(st_w(0x20) == 3 && st_w(0x28) > 0,
+              "create publishes kStAttachSeed/kStAttachSize for initial attachments");
+        check(kv_get(cid, "kMetalRegistryID", reply) == 0 && reply.size() == 12 + 4 + 4 + 8,
+              "selector 10 returns kMetalRegistryID stored at create time");
+        uint32_t got_seed = 0, got_magic = 0;
+        uint64_t got_rid = 0;
+        if (reply.size() == 28) {
+          memcpy(&got_seed, reply.data(), 4);
+          memcpy(&got_magic, reply.data() + 12, 4);
+          memcpy(&got_rid, reply.data() + 20, 8);
+        }
+        check(got_seed == 3 && got_magic == 0x000000d3u && got_rid == want_rid,
+              "kMetalRegistryID attachment carries matching seed and 64-bit value");
+        std::string creation_properties;
+        push_u32(creation_properties, 0x000000d3u);
+        push_u32(creation_properties, 0x80000000u | (1u << 24) | 1u);
+        push_str_tok(creation_properties, 8, false, "kMetalRegistryID");
+        push_u32(creation_properties, 0x80000000u | (4u << 24) | 64u);
+        push_u64(creation_properties, want_rid);
+        check(kv_get(cid, "CreationProperties", reply) == 0 &&
+                  reply.size() == 12 + creation_properties.size() &&
+                  memcmp(reply.data() + 12, creation_properties.data(), creation_properties.size()) == 0,
+              "CreationProperties contains the registry ID used by the Metal handle initializer");
+        check(kv_get(cid, "", reply) == 0 && reply.size() == 12 + st_w(0x28),
+              "published attachment size matches the selector 10 dictionary");
+        check(kv_get(cid, "IOSurfaceBytesPerElement", reply) == 0 && reply.empty() &&
+                  kv_get(cid, "IOSurfaceName", reply) == 0 && reply.empty() &&
+                  kv_get(cid, "IOSurfaceAllocSize", reply) == 0 && reply.empty(),
+              "creation-only keys are not exposed as attachments");
+        const uint64_t a[6] = {cid};
+        iosurface::trap(5, a);
+      }
     }
 
     // method(35) failing to allocate a port must not leak a global surface reference.

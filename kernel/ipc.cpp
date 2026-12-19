@@ -1082,6 +1082,24 @@ void enqueue(uint32_t id, Msg* m) {
       if ((m->descs[i].type == 0 || m->descs[i].type == 4) && m->descs[i].right == R_RECEIVE)
         logf("ipc: msg id %#x from pid %d carries receive right of port %u to port %u (recv task %d, kind %d)",
              m->id, m->sender_pid, m->descs[i].port, id, p.recv_task, static_cast<int>(p.kind));
+      else if (m->descs[i].type == 0)
+        logf("ipc: msg id %#x from pid %d carries descriptor type %u right %d of port %u",
+             m->id, m->sender_pid, m->descs[i].type, static_cast<int>(m->descs[i].right), m->descs[i].port);
+  }
+  if (getenv("IDROID_XPC_DUMP") && log_on(Log::kTrap) && m->body && m->body_len) {
+    // Raw body, matching the earlier debug build's format: 32 bytes per line.
+    const uint32_t n = m->body_len < 8192 ? m->body_len : 8192;
+    logf("    bodydump len=%u", m->body_len);
+    for (uint32_t i = 0; i < n; i += 32) {
+      char line[300];
+      int o = snprintf(line, sizeof line, "    body +%u:", i);
+      for (uint32_t j = 0; j < 32 && i + j < n; ++j)
+        o += snprintf(line + o, sizeof line - o, "%s%02x", j ? " " : "", m->body[i + j]);
+      logf("%s", line);
+    }
+    for (uint32_t i = 0; i < m->ndesc; ++i)
+      logf("    desc %u: type %u right %d port %u", i, m->descs[i].type, static_cast<int>(m->descs[i].right),
+           m->descs[i].port);
   }
   const bool was_empty = p.head == nullptr;
   m->next = nullptr;

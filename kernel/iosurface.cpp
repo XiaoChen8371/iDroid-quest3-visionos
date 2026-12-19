@@ -284,6 +284,41 @@ bool oss_as_key(const OssVal& v, std::string& out) {
   return !out.empty();
 }
 
+// Creation-dictionary keys consumed by IOSurface geometry/layout or allocator setup rather
+// than stored as surface attachments. Custom keys remain available through IOSurfaceCopyValue.
+bool is_creation_only_key(const std::string& key) {
+  static constexpr const char* kSkip[] = {
+      "IOSurfaceWidth",
+      "IOSurfaceHeight",
+      "IOSurfaceBytesPerRow",
+      "IOSurfaceOffset",
+      "IOSurfaceAllocSize",
+      "IOSurfacePixelFormat",
+      "IOSurfaceCacheMode",
+      "IOSurfaceBytesPerElement",
+      "IOSurfaceElementWidth",
+      "IOSurfaceElementHeight",
+      "IOSurfacePlaneInfo",
+      "IOSurfaceIsGlobal",
+      "IOSurfaceMemoryRegion",
+      "IOSurfaceUseParentSize",
+      "IOSurfaceName",
+      "IOSurfaceMapCacheAttribute",
+      "IOSurfacePixelSizeCastingAllowed",
+      "IOSurfaceSubsampling",
+      "IOSurfaceAddressFormat",
+      "IOSurfaceProtectionOptions",
+      "IOSurfaceNonPurgeable",
+      "IOSurfaceClientAddress",
+      "IOSurfaceClientAddressOffset",
+      "IOSurfaceClientAddressRanges",
+  };
+  for (const char* k : kSkip) {
+    if (key == k) return true;
+  }
+  return false;
+}
+
 struct KvEntry {
   std::string key;
   std::vector<uint8_t> val;
@@ -1263,6 +1298,40 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       memcpy(reinterpret_cast<void*>(l.addr + kStRegistryId), &rid, 8);
       *reinterpret_cast<uint8_t*>(l.addr + kStDisplayable) = 1;
       word(l, kStSeed)->store(1);
+      // Publish custom creation properties before the first attachment read.
+      if (!struct_in.empty()) {
+        std::vector<KvEntry> parsed, init_entries;
+        if (oss_parse_set_value(reinterpret_cast<const uint8_t*>(struct_in.data()),
+                                struct_in.size(), parsed)) {
+          for (auto& e : parsed) {
+            if (!is_creation_only_key(e.key)) init_entries.push_back(std::move(e));
+          }
+          if (!init_entries.empty()) {
+            const bool has_registry_id = std::any_of(init_entries.begin(), init_entries.end(),
+                [](const KvEntry& e) { return e.key == "kMetalRegistryID"; });
+            const bool has_creation_properties = std::any_of(init_entries.begin(), init_entries.end(),
+                [](const KvEntry& e) { return e.key == "CreationProperties"; });
+            // Metal's IOSurface-backed shared handle reads kMetalRegistryID from the
+            // CreationProperties attachment. Retain the top-level value for other callers.
+            if (has_registry_id && !has_creation_properties) {
+              std::vector<uint8_t> creation_properties;
+              oss_build_dict(init_entries, creation_properties);
+              init_entries.push_back({"CreationProperties", std::move(creation_properties)});
+            }
+            std::vector<uint8_t> dict_blob;
+            oss_build_dict(init_entries, dict_blob);
+            if (kv_save(id, init_entries)) {
+              word(l, kStAttachSize)->store(static_cast<uint32_t>(dict_blob.size()));
+              word(l, kStAttachSeed)->store(3);
+              ILOG(kMissing, "IOSurface create id %u saved %zu initial attachment(s) (%zu bytes)",
+                   id, init_entries.size(), dict_blob.size());
+            } else {
+              ILOG(kMissing, "IOSurface create id %u failed to save %zu initial attachment(s)",
+                   id, init_entries.size());
+            }
+          }
+        }
+      }
       reply(p, id, l, struct_out);
       ILOG(kMissing, "IOSurface create id %u %llux%llu fmt %#x planes %u size %#llx at %#llx", id,
            (unsigned long long)p.width, (unsigned long long)p.height, p.pixel_format, p.plane_count,
@@ -1271,7 +1340,11 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
     }
     case 4:  // lookup(id) -> lock result
       if (in.empty()) return kIOReturnBadArgument;
-      return lookup(static_cast<uint32_t>(in[0]), struct_out);
+      {
+        int32_t rc = lookup(static_cast<uint32_t>(in[0]), struct_out);
+        ILOG(kMissing, "IOSurface lookup id %u -> %d", static_cast<uint32_t>(in[0]), rc);
+        return rc;
+      }
     case 13: {  // limits: offset/row alignment masks, max bytes per row, width, height; version 1 at 0x22
       struct_out.assign(40, 0);
       // The alignment masks of plane offsets and row strides, as layout() works them out: 64 bytes,
@@ -1427,6 +1500,13 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
     // timestamps, accelerator binding, notifications.
     case 5: case 12: case 17: case 18: case 19: case 20: case 21: case 22: case 24:
     case 31: case 33: case 43: case 44: case 50: case 52: case 54:
+      return 0;
+    case 32:  // a global query read once at client start; the one scalar it wants
+      if (out.empty()) out.resize(1);
+      return 0;
+    case 38:  // a per-surface attribute batch the XPC object maker reads; zeros are
+      // fine, the object carries the surface id and that is what a lookup uses.
+      if (out.empty()) out.resize(4);
       return 0;
     default:
       ILOG(kMissing, "IOSurface: unsupported selector %u (in=%zu struct_in=%zu)", selector, in.size(), struct_in.size());

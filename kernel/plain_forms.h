@@ -41,6 +41,14 @@ inline uint32_t plain_form(uint32_t w, Lacks lacks) {
   return 0;
 }
 
+// PACGA Xd, Xn, Xm|SP -> UDF #(1<<15 | m<<10 | n<<5 | d), matching tools/fwprep/cache.go:softPacga.
+// Pre-rewriting PACGA before execution avoids running native PACGA on hosts without HWCAP_PACG
+// (e.g. Quest 3, whose firmware resets on hardware PACGA instead of delivering SIGILL).
+inline uint32_t soft_pacga(uint32_t w) {
+  if ((w & 0xffe0fc00u) != 0x9ac03000u) return 0;
+  return 0x00008000u | ((w >> 16 & 0x1fu) << 10) | (w & 0x3ffu);
+}
+
 // Whether w may be what plain_form made of something.
 inline bool is_plain(uint32_t w) {
   return w == 0xd65f03c0u || w == 0xd503201fu || (w & 0xffdffc1fu) == 0xd61f0000u ||

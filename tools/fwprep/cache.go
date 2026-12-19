@@ -806,11 +806,16 @@ var macCodePatches = []codePatch{
 	{addr: macNativeGlyphAddr, sum: "e10ae31aa3d6786c60df39869a99d9d07b89b7a79a6041fd6940598a83edd1a0", words: []uint32{0x5280001A}},
 }
 
+// visionOS 27.2.1 (24N124, RealityDevice14,1): no fixed shared-cache code patches yet;
+// registered here so selectCodePatches does not apply iPhone/iPad addresses to it.
+var visionCodePatches []codePatch
+
 // The patches of the caches that have their own, by the UUID in the main file's header;
 // every other cache gets codePatches, which fail on a cache they were not made for.
 var patchesByCache = map[string][]codePatch{
 	"5d2c3c24243038ad87c8de1e45cab89c": watchCodePatches,
 	"c208f2eb29b03d9eba5645fd90e37b16": macCodePatches,
+	"d988ee54d97735d7b68a9a4ee133d0d0": visionCodePatches,
 }
 
 // Caches whose own patches are CPU-only GPU disables that ikernel restores when a GPU is
@@ -1157,7 +1162,9 @@ type Options struct {
 // defaults, which suit a host with every feature.
 func HostOptions() Options {
 	o := hostOptions(runtime.GOOS, runtime.GOARCH, hostHWCap)
-	o.SoftPacga = coresDiffer(pacgaByCore())
+	if !o.SoftPacga {
+		o.SoftPacga = coresDiffer(pacgaByCore())
+	}
 	return o
 }
 
@@ -1165,9 +1172,10 @@ func hostOptions(goos, goarch string, hwcap func(uint64) bool) Options {
 	linux := goos == "linux" || goos == "android"
 	arm64 := goarch == "arm64"
 	return Options{
-		Ldar:    linux && arm64 && !hwcap(hwcapLRCPC),
-		NoPauth: linux && arm64 && !hwcap(hwcapPACA),
-		NoLse2:  linux && arm64 && !hwcap(hwcapUSCAT),
+		Ldar:      linux && arm64 && !hwcap(hwcapLRCPC),
+		NoPauth:   linux && arm64 && !hwcap(hwcapPACA),
+		NoLse2:    linux && arm64 && !hwcap(hwcapUSCAT),
+		SoftPacga: linux && arm64 && !hwcap(hwcapPACG),
 	}
 }
 
@@ -1176,6 +1184,7 @@ const (
 	hwcapLRCPC = 1 << 15
 	hwcapUSCAT = 1 << 25 // LSE2
 	hwcapPACA  = 1 << 30
+	hwcapPACG  = 1 << 31
 )
 
 // hostHWCap reports whether AT_HWCAP has bit; true where the auxiliary vector cannot be read.
@@ -1359,7 +1368,7 @@ func patchCache(dir string) error {
 // (`fwprep job`): the cache's files are patched in place, as `cache -patch-only` does, once for
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
-	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
+	watchCachePatchVersion = "2\n"        // 1: the empty face gallery; 2: appsRestoreFile
 	phoneCachePatchVersion = "phone-10\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: ChronoServices PNG icons; 4: snapshots' gamut; 5: also iPad; 6: SpringBoard snapshot; 7: App Library search; 8: Clock and Calendar bases; 9: skip cameracaptured ISP shader prewarm; 10: AirPlay real-time PTP clock on host time
 )
 
@@ -1422,6 +1431,10 @@ var pacgaProbe = pacgaByCore
 const softPacgaVersion = "1\n"
 
 func refreshSoftPacga(root string, cores func() []coreCode) error {
+	return refreshSoftPacgaForHost(root, false, cores)
+}
+
+func refreshSoftPacgaForHost(root string, noPacg bool, cores func() []coreCode) error {
 	dir := ""
 	for _, rel := range []string{
 		"System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld",
@@ -1441,15 +1454,21 @@ func refreshSoftPacga(root string, cores func() []coreCode) error {
 	if b, err := os.ReadFile(stamp); err == nil && string(b) == softPacgaVersion {
 		return nil
 	}
-	codes := cores()
-	if !coresDiffer(codes) {
-		return nil
-	}
-	fmt.Printf("this processor's cores do not agree on PACGA (%s): ikernel computes it for the shared cache\n",
-		describeCores(codes))
-	at, err := imageAddresses(filepath.Join(dir, "dyld_shared_cache_arm64e"), pacgaImages)
-	if err != nil {
-		return err
+	var at []uint64
+	if noPacg {
+		fmt.Printf("this processor lacks PACG: ikernel computes PACGA for the shared cache\n")
+	} else {
+		codes := cores()
+		if !coresDiffer(codes) {
+			return nil
+		}
+		fmt.Printf("this processor's cores do not agree on PACGA (%s): ikernel computes it for the shared cache\n",
+			describeCores(codes))
+		var err error
+		at, err = imageAddresses(filepath.Join(dir, "dyld_shared_cache_arm64e"), pacgaImages)
+		if err != nil {
+			return err
+		}
 	}
 	all, err := filepath.Glob(filepath.Join(dir, "dyld_shared_cache_arm64e*"))
 	if err != nil {
@@ -1468,8 +1487,15 @@ func refreshSoftPacga(root string, cores func() []coreCode) error {
 				return err
 			}
 			for _, m := range plain {
+				if m.initp&4 == 0 {
+					continue
+				}
+				if noPacg {
+					rewriteCode(b, m, Options{SoftPacga: true})
+					continue
+				}
 				for _, a := range at {
-					if m.initp&4 != 0 && a >= m.addr && a+32 <= m.addr+m.size {
+					if a >= m.addr && a+32 <= m.addr+m.size {
 						rewriteImage(b, m, m.foff+a-m.addr, Options{SoftPacga: true})
 					}
 				}

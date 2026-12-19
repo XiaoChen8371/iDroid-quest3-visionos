@@ -522,14 +522,97 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 	// job and the telephony stack answers as on a Wi-Fi-only device, instead of waiting
 	// for a baseband that never boots.
 	drop(tree, "baseband")
+	// No R1 (bora) coprocessor on Quest 3: dropping it avoids realitycoprocessorloaderd
+	// blocking early boot for 20 seconds waiting for the bora service.
+	if strings.HasPrefix(cstr(m), "Reality") {
+		drop(tree, "bora")
+	}
 	// Display: the framebuffer service sits on the DeviceTree's display pipe (disp0), where
-	// IOMobileFramebuffer.framework looks for device_type and the panel properties.
-	if disp0 := find(tree, "disp0"); disp0 != nil {
+	// IOMobileFramebuffer.framework looks for device_type and the panel properties. Apple
+	// Vision Pro (N301AP) drives its dual micro-OLEDs via dcp/bora and omits arm-io/disp0,
+	// so synthesize IODeviceTree:/arm-io/disp0 for IOMobileFramebuffer.framework.
+	disp0 := find(tree, "disp0")
+	if disp0 == nil && strings.HasPrefix(cstr(m), "Reality") {
+		if armio := find(tree, "arm-io"); armio != nil {
+			disp0 = &regNode{
+				name:   "disp0",
+				class:  "AppleARMIODevice",
+				chain:  cat(base, "AppleARMIODevice"),
+				planes: 3,
+				id:     id.take(),
+				props: vDict{
+					{"name", vData("disp0\x00")},
+					{"device_type", vData("display-subsystem\x00")},
+					{"compatible", vData("disp0,t8110\x00disp0,t8112\x00")},
+				},
+			}
+			armio.children = append(armio.children, disp0)
+		}
+	}
+	if disp0 != nil {
+		dispProps := vDict{
+			{"IOClass", vStr("IOMobileFramebufferShim")},
+			{"IOProviderClass", vStr("AppleARMIODevice")},
+			{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")},
+			{"IOMFBDisplayExternal", vBool(false)},
+			{"IOMFBNumLayers", framebufferLayers()},
+		}
+		dispChain := append([]string{"IOMobileFramebufferShim", "IOMobileFramebuffer"}, base...)
+		if strings.HasPrefix(cstr(m), "Reality") {
+			const visionDisplayUUID = "3563F9D7-C428-4143-B504-EAD2C1C4E66A"
+			dispChain = cat(base, "IOMobileFramebufferShim", "AppleCLCD2", "AppleCLCD", "IOMobileFramebufferAP", "IOMobileFramebuffer")
+			dispProps = append(dispProps,
+				kv{"IOMFBSupportsRotation", vBool(false)},
+				kv{"IOFBTransform", vU32(0)},
+				kv{"IOMFBUUID", vStr(visionDisplayUUID)},
+				kv{"DisplayContainerID", vStr(visionDisplayUUID)},
+				kv{"IOMFBDisplayRefresh", vU32(60)},
+				kv{"ColorElements", vArray{
+					vDict{
+						{"ID", vU32(1)},
+						{"PixelEncoding", vU32(0)},
+						{"Depth", vU32(8)},
+						{"Colorimetry", vU32(1)},
+						{"EOTF", vU32(0)},
+						{"DynamicRange", vU32(0)},
+						{"Range", vU32(0)},
+						{"Score", vU32(1)},
+					},
+				}},
+				kv{"TimingElements", vArray{
+					vDict{
+						{"ID", vU32(1)},
+						{"IsPreferred", vBool(true)},
+						{"IsVirtual", vBool(false)},
+						{"Score", vU32(1)},
+						{"HorizontalAttributes", vDict{
+							{"Active", vU32(1920)},
+							{"Total", vU32(2000)},
+							{"PreciseSyncRate", vU32(60 << 16)},
+							{"SyncRate", vU32(60 << 16)},
+						}},
+						{"VerticalAttributes", vDict{
+							{"Active", vU32(1440)},
+							{"Total", vU32(1500)},
+							{"PreciseSyncRate", vU32(60 << 16)},
+							{"SyncRate", vU32(60 << 16)},
+						}},
+						{"ColorModes", vArray{vU32(1)}},
+					},
+				}},
+			)
+		}
 		disp0.children = append(disp0.children, &regNode{name: "disp0", class: "IOMobileFramebufferShim",
-			chain: append([]string{"IOMobileFramebufferShim", "IOMobileFramebuffer"}, base...), planes: 1, id: id.take(),
-			props: vDict{{"IOClass", vStr("IOMobileFramebufferShim")}, {"IOProviderClass", vStr("AppleARMIODevice")},
-				{"IOUserClientClass", vStr("IOMobileFramebufferUserClient")}, {"IOMFBDisplayExternal", vBool(false)},
-				{"IOMFBNumLayers", framebufferLayers()}}})
+			chain: dispChain, planes: 1, id: id.take(), props: dispProps})
+		if strings.HasPrefix(cstr(m), "Reality") {
+			// CoreBrightness's AppleDCPDisplayService-DISPFW waits up to 180s on an
+			// IOServiceMatched notification for AFKEndpointInterface ("disp0-service",
+			// role="bora-dcps") during backboardd's "start backlight..." phase. Exposing
+			// the service node wakes the notification immediately so backboardd finishes
+			// startup and brings up com.apple.backboard.display.services for SurfBoard.
+			disp0.children = append(disp0.children, service("disp0-service", "AFKEndpointInterface", base,
+				vDict{{"IOProviderClass", vStr("AppleARMIODevice")}, {"role", vStr("bora-dcps")}}, id))
+		}
 	}
 	// On the OLED phone the same interface is a virtual control, not a claim
 	// about the physical panel. Without it CoreBrightness ignores slider changes.
@@ -887,6 +970,9 @@ const macRegistryVersion = "mac-5\n"
 // And of an iPad's tree.
 const padRegistryVersion = "pad-5\n"
 
+// And of an Apple Vision Pro's tree.
+const visionRegistryVersion = "vision-5\n"
+
 // stampFor is the version a registry made from this tree is stamped with.
 func stampFor(dt *dtNode) string {
 	if m, _ := dt.prop("model"); strings.HasPrefix(cstr(m), "Watch") {
@@ -895,6 +981,8 @@ func stampFor(dt *dtNode) string {
 		return macRegistryVersion
 	} else if strings.HasPrefix(cstr(m), "iPad") {
 		return padRegistryVersion
+	} else if strings.HasPrefix(cstr(m), "Reality") {
+		return visionRegistryVersion
 	}
 	return registryVersion
 }

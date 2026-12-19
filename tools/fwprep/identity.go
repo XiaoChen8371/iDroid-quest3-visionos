@@ -26,6 +26,8 @@ var panels = map[string][3]int{
 	"MacBookAir10,1": {2560, 1600, 227}, // MacBook Air 13" M1
 	// iPad mini (6th generation)
 	"iPad14,1": {1488, 2266, 326}, "iPad14,2": {1488, 2266, 326},
+	// Apple Vision Pro (initial bringup geometry sized for 8 GB Quest 3 hosts)
+	"RealityDevice14,1": {1920, 1440, 326},
 }
 
 // writeIdentity writes or removes the identity beside the registry in dir, which is
@@ -50,6 +52,8 @@ func writeIdentity(dir string, dt *dtNode) error {
 	}
 	if strings.HasPrefix(model, "iPad") {
 		lines = append(lines, "hostname=iPad")
+	} else if strings.HasPrefix(model, "Reality") {
+		lines = append(lines, "hostname=Apple-Vision-Pro")
 	}
 	var sv struct {
 		ProductVersion      string

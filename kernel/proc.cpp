@@ -304,7 +304,6 @@ void reset_watch_slot(int slot) {
   const uint64_t keep = ~(1ull << (slot % 64));
   for (auto& q : g->procs) q.watchers[slot / 64] &= keep;
 }
-
 // Where iOS has the apps that are installed, its own and others', each with its extensions.
 constexpr char kAppsDir[] = "/var/containers/Bundle/Application/";
 
@@ -3904,5 +3903,6 @@ int task_suspend_resume(int task, bool suspend) {
   trap::Sys r = suspend_resume(pid, suspend);
   return r.err ? 4 : 0;
 }
+
 
 }  // namespace idroid::proc

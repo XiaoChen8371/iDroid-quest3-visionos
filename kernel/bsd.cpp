@@ -1228,6 +1228,7 @@ Sys do_mmap(const uint64_t* a) {
       uint64_t in_file = static_cast<uint64_t>(meta.size - off);
       const uint64_t bytes = (in_file < len ? in_file : len) & ~3ull;
       loader::rewrite_tpidrro(addr, bytes);
+      if (isa_compat::emulates_generic_pac()) loader::rewrite_soft_pacga(addr, bytes);
       if (prot == (PROT_READ | PROT_EXEC)) isa_compat::note_image(addr, bytes);
     }
     mprotect(r, len, prot);
@@ -2842,7 +2843,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         return dgram ? Sys::fail(d::EINVAL_) : host(writev(fd, v, count));
       if (!guarded && log_on(Log::kTrap) && (fd == 1 || fd == 2)) {
         for (int k = 0; k < count && k < 8; ++k) {
-          char t[600];
+          char t[8192];
           size_t m = v[k].iov_len < sizeof t - 1 ? v[k].iov_len : sizeof t - 1;
           memcpy(t, v[k].iov_base, m);
           for (size_t q = 0; q < m; ++q) if (t[q] < 0x20 || t[q] > 0x7e) t[q] = '.';

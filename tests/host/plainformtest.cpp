@@ -183,12 +183,21 @@ void test_ranges() {
         "forgetting a partial instruction splits its range at word boundaries");
 }
 
+void test_soft_pacga() {
+  printf("soft_pacga:\n");
+  check(soft_pacga(0x9ac23020u) == 0x8820u, "pacga x0, x1, x2 -> udf #0x8820");
+  check(soft_pacga(0x9ad133feu) == 0xc7feu, "pacga x30, xzr, x17 -> udf #0xc7fe");
+  check(soft_pacga(0x9adf3020u) == 0xfc20u, "pacga x0, x1, sp -> udf #0xfc20");
+  check(soft_pacga(0xd65f03c0u) == 0u, "non-pacga left untouched");
+}
+
 }  // namespace
 
 int main() {
   test_cases("without PAuth", kPauth, {.address_pac = true, .rcpc = false, .cntpct = false});
   test_cases("without RCpc", kRcpc, {.address_pac = false, .rcpc = true, .cntpct = false});
   test_cases("trapped CNTPCT_EL0", kCntpct, {.address_pac = false, .rcpc = false, .cntpct = true});
+  test_soft_pacga();
   test_sections();
   test_corecrypto_kept();
   test_ranges();

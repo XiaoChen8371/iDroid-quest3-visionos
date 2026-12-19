@@ -33,6 +33,7 @@
 #include "macho.h"
 #include "pacga.h"
 #include "path.h"
+#include "plain_forms.h"
 #include "signals.h"
 #include "trap.h"
 #include "vm.h"
@@ -971,6 +972,28 @@ void reset_and_map_shared_cache(const char* guest_dir) {
   map_shared_cache(guest_dir);
 }
 
+void rewrite_soft_pacga(uint64_t addr, uint64_t len) {
+  uint64_t hits = 0;
+  plain_forms::each_code_section(addr, len, [&](uint64_t lo, uint64_t hi) {
+    auto* w = reinterpret_cast<uint32_t*>(lo);
+    const uint64_t n = (hi - lo) / 4;
+    uint64_t sec_hits = 0;
+    for (uint64_t i = 0; i < n; ++i) {
+      if (const uint32_t udf = plain_forms::soft_pacga(w[i])) {
+        w[i] = udf;
+        ++sec_hits;
+      }
+    }
+    if (sec_hits) {
+      __builtin___clear_cache(reinterpret_cast<char*>(lo), reinterpret_cast<char*>(hi));
+      hits += sec_hits;
+    }
+  });
+  if (hits)
+    ILOG(kLoad, "rewrote %llu pacga sites at %#llx", (unsigned long long)hits,
+         (unsigned long long)addr);
+}
+
 void rewrite_tpidrro(uint64_t addr, uint64_t len) {
   // mrs xN, tpidrro_el0 -> mov xN, x18 (guest thread pointer lives in x18);
   // mrs xN, tpidr_el0   -> mov xN, xzr (guest CPU 0; TPIDR_EL0 holds ThreadHost*).
@@ -1200,6 +1223,38 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           if (initprot & 4) {
             rewrite_tpidrro(vmaddr, filesize);
+            if (isa_compat::emulates_generic_pac()) {
+              if (!fileoff) {
+                rewrite_soft_pacga(vmaddr, filesize);
+              } else {
+                const uint32_t nsects = rd<uint32_t>(c + 64);
+                const uint64_t seg_end = vmaddr + filesize;
+                uint64_t seg_hits = 0;
+                for (uint32_t s = 0; s < nsects && 72 + (s + 1) * 80ull <= size; ++s) {
+                  const uint8_t* sect = c + 72 + s * 80;
+                  const uint64_t lo = (rd<uint64_t>(sect + 32) + slide + 3) & ~3ull;
+                  const uint64_t hi = rd<uint64_t>(sect + 32) + slide + rd<uint64_t>(sect + 40);
+                  if (!(rd<uint32_t>(sect + 64) & 0x80000400u) || lo < vmaddr || hi > seg_end || lo >= hi)
+                    continue;
+                  auto* w = reinterpret_cast<uint32_t*>(lo);
+                  const uint64_t nw = (hi - lo) / 4;
+                  uint64_t sec_hits = 0;
+                  for (uint64_t k = 0; k < nw; ++k) {
+                    if (const uint32_t udf = plain_forms::soft_pacga(w[k])) {
+                      w[k] = udf;
+                      ++sec_hits;
+                    }
+                  }
+                  if (sec_hits) {
+                    __builtin___clear_cache(reinterpret_cast<char*>(lo), reinterpret_cast<char*>(hi));
+                    seg_hits += sec_hits;
+                  }
+                }
+                if (seg_hits)
+                  ILOG(kLoad, "rewrote %llu pacga sites in %s at %#llx", (unsigned long long)seg_hits,
+                       name, (unsigned long long)vmaddr);
+              }
+            }
             // write_code restores permissions a whole guest page at a time.
             // A short segment can end on a 4 KiB host boundary inside one.
             if (!fileoff && prot == (PROT_READ | PROT_EXEC) && vmaddr == vm::round_down(vmaddr))

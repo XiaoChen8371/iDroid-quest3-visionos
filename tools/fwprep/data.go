@@ -121,6 +121,42 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 	if err := writePlist(filepath.Join(managed, ".GlobalPreferences.plist"), map[string]any{"CAEnableDeepFramebuffer": false}); err != nil {
 		return err
 	}
+	// visionOS RealitySimulation preferences: disable Vision Pro hardware-only subsystems
+	// (Polaris passthrough, hardware passthrough tinting, environment probes, lite body tracking,
+	// VRR) and pick standard 8-bit sRGB color / separate depth formats compatible with Quest 3's
+	// Adreno 740 Vulkan backend, while configuring wakeboardd V201 + VirtualDisplay geometry.
+	if isVision(root) {
+		rsPrefs := map[string]any{
+			"PassthroughProviderEnabled":        false,
+			"PassthroughEffectsDisabled":        true,
+			"EnableHardwarePassthroughTinting":  false,
+			"EnableEnvironmentProbes":           false,
+			"EnableLiteBodyTracking":            false,
+			"SeparateDepthStencil":              true,
+			"OverrideColorPixelFormat":          "MTLPixelFormatBGRA8Unorm_sRGB",
+			"DepthPixelFormat":                  "MTLPixelFormatDepth32Float",
+			"VRREnabled":                        false,
+			"VirtualDisplayWidth":               1920,
+			"VirtualDisplayHeight":              1440,
+			"VirtualDisplayPointScale":          2,
+			"VirtualDisplayRefreshRate":         60,
+			"SimulateOnHeadRevealNextBoot":      true,
+			"SuppressLogoOnNextBoot":            true,
+			"DisplayRevealValidHeadPoseTimeout": 0,
+			"InitialBootUserActiveDelay":        0,
+			"ShowCursor":                        true,
+		}
+		for _, p := range []string{
+			filepath.Join(managed, "com.apple.RealitySimulation.plist"),
+			filepath.Join(v, "mobile/Library/Preferences/com.apple.RealitySimulation.plist"),
+			filepath.Join(v, "root/Library/Preferences/com.apple.RealitySimulation.plist"),
+			filepath.Join(root, "Library/Preferences/com.apple.RealitySimulation.plist"),
+		} {
+			if err := writePlist(p, rsPrefs); err != nil {
+				return err
+			}
+		}
+	}
 	if err := stageSystemApps(root); err != nil {
 		if !errors.Is(err, errLaunchIndex) {
 			return err
@@ -136,7 +172,7 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 	if err := ensureOwnJobs(root); err != nil {
 		return err
 	}
-	return disableDaemons(filepath.Join(v, "db/com.apple.xpc.launchd"), isWatch(root))
+	return disableDaemonsFor(filepath.Join(v, "db/com.apple.xpc.launchd"), isWatch(root), isVision(root), nil)
 }
 
 // Auto-removable optional wallpaper proxy apps (no Home Screen icons) that PosterBoard
@@ -515,11 +551,13 @@ func makeDisk(root, ikernel string) error {
 // enabled makes launchd hold their MachServices while respawning them every 10 s, stalling
 // clients such as appstored (45 s SystemAppMigrator timeout) and generating crash loops
 // during boot. Labels the system has disabled itself are kept.
-func disableDaemons(dir string, watch bool) error { return disableDaemonsBut(dir, watch, nil) }
+func disableDaemons(dir string, watch bool) error {
+	return disableDaemonsFor(dir, watch, false, nil)
+}
 
-// disableDaemonsBut leaves enabled the jobs a package's IOKit service brings back
+// disableDaemonsFor leaves enabled the jobs a package's IOKit service brings back
 // (iokitsvc.go, restoredJobs).
-func disableDaemonsBut(dir string, watch bool, restored map[string]bool) error {
+func disableDaemonsFor(dir string, watch, vision bool, restored map[string]bool) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -538,7 +576,7 @@ func disableDaemonsBut(dir string, watch bool, restored map[string]bool) error {
 	for _, label := range launchdReenabledLabels {
 		delete(disabled, label)
 	}
-	for _, label := range disabledLabels(watch) {
+	for _, label := range disabledLabelsFor(watch, vision) {
 		if restored[label] {
 			delete(disabled, label)
 			continue

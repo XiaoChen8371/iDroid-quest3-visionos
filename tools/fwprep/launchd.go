@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"syscall"
 
@@ -19,7 +20,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v34\n"
+const launchdPruneVersion = "p1-2-v35\n"
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App (e.g. an older root booting offline before backfill, or a
@@ -91,6 +92,16 @@ var launchdDisabledLabels = []string{
 	"com.apple.driverkitd",
 	"com.apple.appleh13camerad",
 	"com.apple.dietappleh13camerad",
+	// Apple Vision Pro hardware-only daemons absent on Android/Quest hosts (R1 coprocessor,
+	// Vision cameras, Optic ID / eye-hand enrollment, micro-OLED display compensation,
+	// Polaris MSG sensor graph, motorized IPD/CV factory calibration).
+	"com.apple.realitycoprocessorloaderd",
+	"com.apple.applevisioncamerad",
+	"com.apple.realitycamerad",
+	"com.apple.realityenrolld",
+	"com.apple.displaycompensationd",
+	"com.apple.polarisd",
+	"com.apple.ve.cvcalibrationd",
 	"com.apple.uarpassetmanagerd",
 	"com.apple.uarpd",
 	"com.apple.uarphidd",
@@ -411,6 +422,8 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.financed",
 	"com.apple.ScreenTimeAgent",
 	"com.apple.dmd",
+	"com.apple.situationalawarenessd",
+	"com.apple.wakeboardd",
 }, accountServiceLabels...)
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
@@ -455,7 +468,9 @@ var launchdStartupLabels = map[string]bool{
 // clients spin-loop or stall backboardd if disabled or deferred.
 var launchdCoreKeepLabels = map[string]bool{
 	"com.apple.SpringBoard":                    true,
+	"com.apple.SurfBoard":                      true,
 	"com.apple.backboardd":                     true,
+	"com.apple.wakeboardd":                     true,
 	"com.apple.runningboardd":                  true,
 	"com.apple.logd":                           true,
 	"com.apple.UserEventAgent-System":          true,
@@ -667,7 +682,7 @@ func pruneLaunchdCache(root string) error {
 		return origErr
 	}
 
-	pruneLaunchdDocWith(doc, watch, appCryptex)
+	pruneLaunchdDocForDevice(doc, watch, isVision(root), appCryptex)
 	if jobs, ok := doc["LaunchDaemons"].(map[string]any); origErr == nil && !watch && (!ok || !hasNativeJobs(jobs)) {
 		return fmt.Errorf("launchd.plist.orig has no usable LaunchDaemons after pruning; restore the matching firmware's original and retry")
 	}
@@ -735,25 +750,53 @@ func productName(root string) string {
 	return sv.ProductName
 }
 
+// Disabled on visionOS only: Vision Pro hardware-dependent daemons absent on Quest hosts
+// whose Mach services stall backboardd's RSRenderServer initialization synchronously if
+// launchd keeps their endpoints alive:
+//   - com.apple.audiomxd: PolarisAudio blocks on com.apple.polaris.systemgraph before serving AudioSession.
+//   - com.apple.arkitd / com.apple.arkitd_objecttracking: Vision Pro camera SLAM/world-tracking;
+//     blocks backboardd's synchronous getTravelModeEnabledStatusWithReply: call.
+//   - com.apple.makod: Vision Pro EyeSight front display daemon (stalls CoreBrightness MakoServices).
+var visionDisabledLabels = []string{
+	"com.apple.audiomxd",
+	"com.apple.arkitd",
+	"com.apple.arkitd_objecttracking",
+	"com.apple.makod",
+}
+
 // isWatch says whether the root's firmware is watchOS (SystemVersion.plist's ProductName).
 func isWatch(root string) bool { return productName(root) == "Watch OS" }
 
 // isMac says whether the root's firmware is macOS (SystemVersion.plist's ProductName).
 func isMac(root string) bool { return productName(root) == "macOS" }
 
+// isVision says whether the root's firmware is visionOS (SystemVersion.plist's ProductName).
+func isVision(root string) bool {
+	p := productName(root)
+	return p == "xrOS" || p == "visionOS"
+}
+
 // disabledLabels are the labels disabled on the root's kind of device.
-func disabledLabels(watch bool) []string {
-	if !watch {
+func disabledLabels(watch bool) []string { return disabledLabelsFor(watch, false) }
+
+func disabledLabelsFor(watch, vision bool) []string {
+	if !watch && !vision {
 		return launchdDisabledLabels
 	}
 	var out []string
 	for _, l := range launchdDisabledLabels {
-		if !watchOwnLabels[l] {
+		if !watch || !watchOwnLabels[l] {
 			out = append(out, l)
 		}
 	}
-	out = append(out, watchDisabledLabels...)
-	return append(out, accountServiceLabels...)
+	if watch {
+		out = append(out, watchDisabledLabels...)
+		out = append(out, accountServiceLabels...)
+	}
+	if vision {
+		out = append(out, visionDisabledLabels...)
+	}
+	return out
 }
 
 func pruneLaunchdDoc(doc map[string]any) { pruneLaunchdDocWith(doc, false, true) }
@@ -761,10 +804,20 @@ func pruneLaunchdDoc(doc map[string]any) { pruneLaunchdDocWith(doc, false, true)
 func pruneLaunchdDocFor(doc map[string]any, watch bool) { pruneLaunchdDocWith(doc, watch, true) }
 
 func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex bool) {
+	pruneLaunchdDocForDevice(doc, watch, false, appCryptex)
+}
+
+func pruneLaunchdDocForDevice(doc map[string]any, watch, vision, appCryptex bool) {
 	if lds, ok := doc["LaunchDaemons"].(map[string]any); ok {
 		disabled := map[string]bool{}
-		for _, l := range disabledLabels(watch) {
+		for _, l := range disabledLabelsFor(watch, vision) {
 			disabled[l] = true
+		}
+		visionDisabled := map[string]bool{}
+		if vision {
+			for _, l := range visionDisabledLabels {
+				visionDisabled[l] = true
+			}
 		}
 		for key, rawJob := range lds {
 			job, ok := rawJob.(map[string]any)
@@ -772,6 +825,10 @@ func pruneLaunchdDocWith(doc map[string]any, watch, appCryptex bool) {
 				continue
 			}
 			label, _ := job["Label"].(string)
+			if visionDisabled[label] {
+				delete(lds, key)
+				continue
+			}
 			if launchdCoreKeepLabels[label] || launchdEagerLabels[label] || (watch && watchKeepLabels[label]) {
 				continue
 			}
@@ -1024,7 +1081,7 @@ func jobCmd(args []string) (result error) {
 		}
 	}
 	stageErr := stageSystemApps(*root)
-	jobErr := disableDaemonsBut(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root), restored)
+	jobErr := disableDaemonsFor(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root), isVision(*root), restored)
 	if jobErr == nil {
 		jobErr = pruneLaunchdCache(*root)
 	}
@@ -1039,7 +1096,7 @@ func jobCmd(args []string) (result error) {
 	if err := refreshCachePatches(*root); err != nil {
 		return errors.Join(err, ensureOwnJobs(*root))
 	}
-	if err := refreshSoftPacga(*root, pacgaByCore); err != nil {
+	if err := refreshSoftPacgaForHost(*root, hostOptions(runtime.GOOS, runtime.GOARCH, hostHWCap).SoftPacga, pacgaByCore); err != nil {
 		return errors.Join(err, ensureOwnJobs(*root))
 	}
 	if !isWatch(*root) {

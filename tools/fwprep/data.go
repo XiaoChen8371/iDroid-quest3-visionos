@@ -123,8 +123,8 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 	}
 	// visionOS RealitySimulation preferences: disable Vision Pro hardware-only subsystems
 	// (Polaris passthrough, hardware passthrough tinting, environment probes, lite body tracking,
-	// VRR) and pick standard 8-bit sRGB color / separate depth formats compatible with Quest 3's
-	// Adreno 740 Vulkan backend, while configuring wakeboardd V201 + VirtualDisplay geometry.
+	// VRR). Use standard 8-bit sRGB color and a combined depth/stencil texture that the Vulkan
+	// runtime can bind to both aspects of a render pass. Configure wakeboardd's virtual display.
 	if isVision(root) {
 		rsPrefs := map[string]any{
 			"PassthroughProviderEnabled":        false,
@@ -132,9 +132,9 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 			"EnableHardwarePassthroughTinting":  false,
 			"EnableEnvironmentProbes":           false,
 			"EnableLiteBodyTracking":            false,
-			"SeparateDepthStencil":              true,
+			"SeparateDepthStencil":              false,
 			"OverrideColorPixelFormat":          "MTLPixelFormatBGRA8Unorm_sRGB",
-			"DepthPixelFormat":                  "MTLPixelFormatDepth32Float",
+			"DepthPixelFormat":                  "MTLPixelFormatDepth32Float_Stencil8",
 			"VRREnabled":                        false,
 			"VirtualDisplayWidth":               1920,
 			"VirtualDisplayHeight":              1440,

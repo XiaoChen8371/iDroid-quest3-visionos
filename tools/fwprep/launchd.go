@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -21,6 +22,10 @@ import (
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
 const launchdPruneVersion = "p1-2-v35\n"
+
+const polarisLabel = "com.apple.polarisd"
+const polarisJobKey = "/System/Library/LaunchDaemons/com.apple.polarisd.plist"
+const polarisPruneSuffix = "-polaris\n"
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App (e.g. an older root booting offline before backfill, or a
@@ -100,7 +105,7 @@ var launchdDisabledLabels = []string{
 	"com.apple.realitycamerad",
 	"com.apple.realityenrolld",
 	"com.apple.displaycompensationd",
-	"com.apple.polarisd",
+	polarisLabel,
 	"com.apple.ve.cvcalibrationd",
 	"com.apple.uarpassetmanagerd",
 	"com.apple.uarpd",
@@ -616,6 +621,10 @@ func jobProgram(job map[string]any) string {
 // on demand), and other daemons lose eager RunAtLoad/KeepAlive and normally LaunchEvents
 // while keeping their MachServices intact so they still launch on demand.
 func pruneLaunchdCache(root string) error {
+	return pruneLaunchdCacheWithPolaris(root, false)
+}
+
+func pruneLaunchdCacheWithPolaris(root string, polarisReady bool) error {
 	xpcDir := filepath.Join(root, "System/Library/xpc")
 	cachePath := filepath.Join(xpcDir, "launchd.plist")
 	origPath := cachePath + ".orig"
@@ -635,10 +644,14 @@ func pruneLaunchdCache(root string) error {
 	watch := isWatch(root)
 	appCryptex := watch || hasAppCryptex(root)
 	wantStamp := launchdPruneStamp(root)
+	if polarisReady {
+		wantStamp = strings.TrimSuffix(wantStamp, "\n") + polarisPruneSuffix
+	}
 	current := stampErr == nil && string(stamp) == wantStamp
 	if origErr == nil {
 		if current {
-			if jobs, ok := binaryLaunchdJobs(cachePath); ok && (watch || hasNativeJobs(jobs)) {
+			if jobs, ok := binaryLaunchdJobs(cachePath); ok && (watch || hasNativeJobs(jobs)) &&
+				(!polarisReady || jobs[polarisJobKey] != nil) {
 				return nil
 			}
 		}
@@ -682,7 +695,12 @@ func pruneLaunchdCache(root string) error {
 		return origErr
 	}
 
+	jobs, _ := doc["LaunchDaemons"].(map[string]any)
+	polarisJob := jobs[polarisJobKey]
 	pruneLaunchdDocForDevice(doc, watch, isVision(root), appCryptex)
+	if polarisReady && polarisJob != nil {
+		jobs[polarisJobKey] = polarisJob
+	}
 	if jobs, ok := doc["LaunchDaemons"].(map[string]any); origErr == nil && !watch && (!ok || !hasNativeJobs(jobs)) {
 		return fmt.Errorf("launchd.plist.orig has no usable LaunchDaemons after pruning; restore the matching firmware's original and retry")
 	}
@@ -705,6 +723,24 @@ func pruneLaunchdCache(root string) error {
 		}
 	}
 	return writeFileAtomic(stampPath, []byte(wantStamp))
+}
+
+func syncLaunchdForDevice(root string, restored map[string]bool) error {
+	polarisReady, polarisErr := prepareVisionPolaris(root)
+	if polarisReady {
+		enabled := make(map[string]bool, len(restored)+1)
+		maps.Copy(enabled, restored)
+		enabled[polarisLabel] = true
+		restored = enabled
+	}
+	dir := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
+	if err := disableDaemonsFor(dir, isWatch(root), isVision(root), restored); err != nil {
+		return errors.Join(polarisErr, err)
+	}
+	if polarisReady {
+		return pruneLaunchdCacheWithPolaris(root, true)
+	}
+	return errors.Join(polarisErr, pruneLaunchdCache(root))
 }
 
 // On a watch the system application is Carousel, and the daemons that keep a phone in
@@ -1081,10 +1117,7 @@ func jobCmd(args []string) (result error) {
 		}
 	}
 	stageErr := stageSystemApps(*root)
-	jobErr := disableDaemonsFor(filepath.Join(*root, "private/var/db/com.apple.xpc.launchd"), isWatch(*root), isVision(*root), restored)
-	if jobErr == nil {
-		jobErr = pruneLaunchdCache(*root)
-	}
+	jobErr := syncLaunchdForDevice(*root, restored)
 	if errors.Is(stageErr, errLaunchIndex) {
 		indexErr := stageErr
 		defer func() { result = errors.Join(indexErr, result) }()

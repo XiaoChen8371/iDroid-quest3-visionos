@@ -12,6 +12,36 @@ import (
 	"github.com/blacktop/go-plist"
 )
 
+func TestPackageCleanupKeepsNativeVisionPolaris(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "System/Library/xpc")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(dir, "launchd.plist")
+	raw, err := plist.Marshal(map[string]any{"LaunchDaemons": map[string]any{
+		polarisJobKey: map[string]any{"Label": polarisLabel, "RunAtLoad": true, "KeepAlive": true},
+	}}, plist.BinaryFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{cache, cache + ".orig"} {
+		if err := os.WriteFile(path, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stamp := filepath.Join(dir, ".launchd.pruned")
+	if err := os.WriteFile(stamp, []byte("test"+polarisPruneSuffix), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncRestoredJobs(root, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(cache); err != nil || !bytes.Equal(raw, got) {
+		t.Fatalf("package cleanup changed the native Polaris job: %v", err)
+	}
+}
+
 func TestSyncPackageServices(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "private/var/jb/Library/idroid/IOKitServices")

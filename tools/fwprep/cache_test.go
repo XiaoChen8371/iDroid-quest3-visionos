@@ -408,6 +408,114 @@ func patchCacheFile(secondSize uint64) []byte {
 	return b
 }
 
+func TestStandaloneCodePatchesRequireAllTargets(t *testing.T) {
+	b := patchCacheFile(0x48)
+	patches := []codePatch{
+		{addr: 0x10040, expect: []uint32{0x11111111}, words: []uint32{0xAAAAAAAA}},
+		{addr: 0x30040, words: []uint32{0xBBBBBBBB}},
+	}
+	if _, err := applyCodePatchList(b, patches, true); err == nil {
+		t.Fatal("a standalone patch set with a missing target succeeded")
+	}
+	if got := le.Uint32(b[0x1040:]); got != 0x11111111 {
+		t.Fatalf("the first patch was made despite the missing second target: %#08x", got)
+	}
+}
+
+// prepareVisionPolaris makes every subcache's patches, and only where all of that
+// subcache's targets hold the firmware words they were made for.
+func TestPrepareVisionPolarisPatchesEverySubcache(t *testing.T) {
+	root := t.TempDir()
+	write := func(rel string, b []byte) {
+		t.Helper()
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("System/Library/CoreServices/SystemVersion.plist",
+		[]byte(`<plist version="1.0"><dict><key>ProductName</key><string>visionOS</string></dict></plist>`))
+	main := make([]byte, 0x200)
+	u, err := hex.DecodeString(visionCacheUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(main[0x58:], u)
+	const dir = "System/Library/Caches/com.apple.dyld/"
+	write(dir+"dyld_shared_cache_arm64e", main)
+
+	subcache := func(addr uint64, orig uint32) []byte {
+		b := make([]byte, 0x2000)
+		copy(b, "dyld_v1  arm64e")
+		le.PutUint32(b[0x10:], 0x40)
+		le.PutUint32(b[0x14:], 1)
+		le.PutUint64(b[0x40:], addr&^0xfff)
+		le.PutUint64(b[0x48:], 0x1000)
+		le.PutUint64(b[0x50:], 0x1000)
+		le.PutUint32(b[0x40+28:], 5)
+		le.PutUint32(b[0x1000+addr&0xfff:], orig)
+		return b
+	}
+	sumOf := func(w uint32) string {
+		var b [4]byte
+		le.PutUint32(b[:], w)
+		s := sha256.Sum256(b[:])
+		return hex.EncodeToString(s[:])
+	}
+	const ipdAddr, polarisAddr = uint64(0x20040), uint64(0x30040)
+	old := visionSubcachePatches
+	defer func() { visionSubcachePatches = old }()
+	visionSubcachePatches = []struct {
+		suffix  string
+		patches []codePatch
+	}{
+		{".38", []codePatch{{addr: ipdAddr, sum: sumOf(0x11111111), words: []uint32{0xAAAAAAAA}}}},
+		{".50", []codePatch{{addr: polarisAddr, sum: sumOf(0x22222222), words: []uint32{0xBBBBBBBB}}}},
+	}
+	write(dir+"dyld_shared_cache_arm64e.38", subcache(ipdAddr, 0x11111111))
+	write(dir+"dyld_shared_cache_arm64e.50", subcache(polarisAddr, 0x22222222))
+
+	if ok, err := prepareVisionPolaris(root); !ok || err != nil {
+		t.Fatalf("prepareVisionPolaris = %v, %v", ok, err)
+	}
+	for _, tc := range []struct {
+		file string
+		want uint32
+	}{{".38", 0xAAAAAAAA}, {".50", 0xBBBBBBBB}} {
+		b, err := os.ReadFile(filepath.Join(root, dir+"dyld_shared_cache_arm64e"+tc.file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := le.Uint32(b[0x1040:]); got != tc.want {
+			t.Errorf("%s: patched word = %#08x, want %#08x", tc.file, got, tc.want)
+		}
+	}
+	if ok, err := prepareVisionPolaris(root); !ok || err != nil {
+		t.Fatalf("a second prepareVisionPolaris = %v, %v", ok, err)
+	}
+
+	// A subcache holding other code: an error, and that subcache is left as it was.
+	write(dir+"dyld_shared_cache_arm64e.50", subcache(polarisAddr, 0x33333333))
+	if ok, err := prepareVisionPolaris(root); ok || err == nil {
+		t.Fatalf("an incompatible subcache: %v, %v", ok, err)
+	}
+	b, err := os.ReadFile(filepath.Join(root, dir+"dyld_shared_cache_arm64e.50"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := le.Uint32(b[0x1040:]); got != 0x33333333 {
+		t.Errorf("a rejected subcache was changed: %#08x", got)
+	}
+
+	write(dir+"dyld_shared_cache_arm64e.50", []byte("dyld_v1  arm64e"))
+	if ok, err := prepareVisionPolaris(root); ok || err == nil {
+		t.Fatalf("a truncated subcache: %v, %v", ok, err)
+	}
+}
+
 func TestApplyCodePatches(t *testing.T) {
 	old := activePatches
 	activePatches = []codePatch{

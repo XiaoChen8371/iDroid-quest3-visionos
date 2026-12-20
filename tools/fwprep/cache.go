@@ -806,16 +806,92 @@ var macCodePatches = []codePatch{
 	{addr: macNativeGlyphAddr, sum: "e10ae31aa3d6786c60df39869a99d9d07b89b7a79a6041fd6940598a83edd1a0", words: []uint32{0x5280001A}},
 }
 
-// visionOS 27.2.1 (24N124, RealityDevice14,1): no fixed shared-cache code patches yet;
-// registered here so selectCodePatches does not apply iPhone/iPad addresses to it.
-var visionCodePatches []codePatch
+const visionCacheUUID = "d988ee54d97735d7b68a9a4ee133d0d0"
+
+// visionOS 27.2.1 (24N124). Polaris also supplies the shared buffers the user experience
+// manager needs to publish the system's display state. Android has no AppleMSG sensor
+// coprocessor. Report that capability as absent and let the MSG watchdog thread release
+// its resources if the device or its watchdog connection is unavailable.
+var visionPolarisPatches = []codePatch{
+	{addr: 0x25A636204, sum: "59f6578039ee28cd7c0a6ddd95b2f110cb87461440d24b9fbaa903076d112d45",
+		words: []uint32{0x52800000, 0xD65F03C0}}, // -[PLSSettings doesProductTypeSupportMSG]
+	{addr: 0x25A5EBE0C, sum: "dd3c071b90cf8c6239b88395a79c0a750b1c68ea13bded55355013a853f3bc7a",
+		words: []uint32{0x35000960}}, // connection failed: release the watchdog's workgroup
+	{addr: 0x25A5EBE2C, sum: "50342fee7e0417a67773f942eda3d50e1800424aa77decf8c1eaccd2b9330e9c",
+		words: []uint32{0x35000860}}, // watchdog unavailable: same cleanup
+}
+
+// SurfBoard waits up to a minute for the motorized IPD controller on the guest's
+// main thread. The virtual headset has no such controller. Use the existing
+// "HID device not found" result immediately when there is no configured timeout.
+var visionIPDPatches = []codePatch{
+	{addr: 0x22DAFE4E0, sum: "e79efe8faa0e02ead2b25d783fa867418e1a4497de270ab1229df1d9812b715b",
+		words: []uint32{0x5280001B}}, // IPDControl: fallback timeout for the HID lookup
+}
+
+// All of the visionOS patches, for patchCache, which tries each one in every subcache.
+var visionCodePatches = append(append([]codePatch{}, visionPolarisPatches...), visionIPDPatches...)
+
+// The executable subcache each group of visionOS patches lives in.
+var visionSubcachePatches = []struct {
+	suffix  string
+	patches []codePatch
+}{
+	{".38", visionIPDPatches},
+	{".50", visionPolarisPatches},
+}
+
+// Install the compatibility changes before restoring polarisd in launchd. Every patch of
+// a subcache must be found there (applyCodePatchList's standalone mode), so a cache of
+// another build is left as it is and the caller keeps polarisd disabled.
+func prepareVisionPolaris(root string) (bool, error) {
+	if !isVision(root) {
+		return false, nil
+	}
+	main := filepath.Join(root, "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e")
+	f, err := os.Open(main)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var uuid [16]byte
+	_, err = f.ReadAt(uuid[:], 0x58)
+	f.Close()
+	if err != nil {
+		return false, err
+	}
+	if hex.EncodeToString(uuid[:]) != visionCacheUUID {
+		return false, nil
+	}
+
+	for _, sub := range visionSubcachePatches {
+		found := false
+		err := mapFile(main+sub.suffix, func(cache []byte) error {
+			if !strings.HasPrefix(string(cache[:7]), "dyld_v1") {
+				return fmt.Errorf("invalid dyld cache header")
+			}
+			_, err := applyCodePatchList(cache, sub.patches, true)
+			found = err == nil
+			return err
+		})
+		if err != nil {
+			return false, fmt.Errorf("prepare visionOS cache %s: %w", sub.suffix, err)
+		}
+		if !found {
+			return false, fmt.Errorf("visionOS cache %s is incomplete", sub.suffix)
+		}
+	}
+	return true, nil
+}
 
 // The patches of the caches that have their own, by the UUID in the main file's header;
 // every other cache gets codePatches, which fail on a cache they were not made for.
 var patchesByCache = map[string][]codePatch{
 	"5d2c3c24243038ad87c8de1e45cab89c": watchCodePatches,
 	"c208f2eb29b03d9eba5645fd90e37b16": macCodePatches,
-	"d988ee54d97735d7b68a9a4ee133d0d0": visionCodePatches,
+	visionCacheUUID:                    visionCodePatches,
 }
 
 // Caches whose own patches are CPU-only GPU disables that ikernel restores when a GPU is
@@ -1093,6 +1169,10 @@ var activePatches = codePatches
 // for restoreFile - made half way, they would look made already on the next run, and
 // their words could never be kept for ikernel to put back.
 func applyCodePatches(b []byte) (int, error) {
+	return applyCodePatchList(b, activePatches, false)
+}
+
+func applyCodePatchList(b []byte, patches []codePatch, standalone bool) (int, error) {
 	maps, err := plainMappings(b)
 	if err != nil {
 		return 0, err
@@ -1103,8 +1183,8 @@ func applyCodePatches(b []byte) (int, error) {
 	}
 	var todo []located
 	done := 0
-	for i := range activePatches {
-		p := &activePatches[i]
+	for i := range patches {
+		p := &patches[i]
 		if p.cpuSubcache != "" {
 			continue
 		}
@@ -1135,10 +1215,13 @@ func applyCodePatches(b []byte) (int, error) {
 			break
 		}
 	}
+	if standalone && done != len(patches) {
+		return 0, fmt.Errorf("found %d of %d code patch targets in the cache file", done, len(patches))
+	}
 	replaced.Lock()
 	for _, l := range todo {
 		for i, w := range l.p.words {
-			if replaced.uuid != "" {
+			if !standalone && replaced.uuid != "" {
 				replaced.words[l.p.addr+uint64(i)*4] = le.Uint32(b[l.off+uint64(i)*4:])
 			}
 			le.PutUint32(b[l.off+uint64(i)*4:], w)

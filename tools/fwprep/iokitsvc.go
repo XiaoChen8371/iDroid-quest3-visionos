@@ -285,9 +285,16 @@ func syncRestoredJobs(root string, restored map[string]bool) error {
 	if _, err := os.Stat(cachePath + ".orig"); err != nil {
 		return nil
 	}
+	// The firmware preparation owns Polaris once it has made the visionOS cache
+	// compatible. Package cleanup must preserve the native job and its startup options.
+	stamp, _ := os.ReadFile(filepath.Join(filepath.Dir(cachePath), ".launchd.pruned"))
+	nativePolaris := bytes.HasSuffix(stamp, []byte(polarisPruneSuffix))
 	disabled := map[string]bool{}
 	there := false
 	for _, l := range disabledLabels(isWatch(root)) {
+		if nativePolaris && l == polarisLabel {
+			continue
+		}
 		disabled[l] = true
 		// (A label is ASCII, and stored as it is written: most caches have none of them.)
 		there = there || bytes.Contains(raw, []byte(l))
@@ -304,7 +311,7 @@ func syncRestoredJobs(root string, restored map[string]bool) error {
 		return fmt.Errorf("launchd.plist has no LaunchDaemons")
 	}
 	changed := false
-	have := map[string]bool{}
+	have := map[string]bool{polarisLabel: nativePolaris}
 	for key, rawJob := range lds {
 		job, _ := rawJob.(map[string]any)
 		label, _ := job["Label"].(string)

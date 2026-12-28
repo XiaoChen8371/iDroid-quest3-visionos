@@ -25,7 +25,9 @@ On a connected headset with the standalone app running, inspect the latest statu
 - hand_profile indicates that EXT actions were attached. hand_actions, hands,
   aim and joint_fallback are live bit masks (1 right, 2 left, 3 both).
 - source is the last selected device (1 right Touch, 2 left Touch, 3 hands,
-  4 head reticle). A pointer value of -1,-1 means no current pointer.
+  4 head reticle, 5 direct finger touch). A pointer value of -1,-1 means no current pointer.
+- direct_hands is a live bit mask (1 right, 2 left, 3 both) for near-field
+  direct finger touch, and direct_taps counts direct-touch releases.
 - pinches counts rising edges. taps and drags count outgoing touch releases,
   not acknowledgments from the guest.
 - With valid head tracking, look up and center the headset on the left
@@ -38,10 +40,18 @@ a new pinch. After losing tracking, open the hand over the panel before
 pinching again. A second hand already pinched during a drag must also open
 before it can take over.
 
-The guest receives a single normalized contact. A hand ray identifies the
-initial contact. During a pinch the palm supplies lateral and vertical motion
-when available. This is indirect manipulation and does not perform physical
-finger collision against the guest keyboard or per-window depth testing.
+Near-field direct finger touch probes each extended index fingertip against the
+virtual arm's-reach touch plane (6DoF projection) or rendered surface (curved
+cylinder / flat quad). Both hands can hover and tap concurrently on independent
+multi-touch finger slots (right = finger 0, left = finger 1) for direct virtual
+keyboard typing. Fingertips must approach through the front hover zone for at
+least 20 ms before pressing and pull back past the release hysteresis threshold
+to lift.
+
+In far-field mode, the guest receives a single normalized contact identified by
+the hand ray, with palm-driven lateral and vertical motion during a pinch.
+Per-window 3D depth separation remains constrained by RealitySimulation's
+single composited virtual display view.
 
 The app samples a 160 by 80 pixel area around a hovering hand pointer at most
 once per four render ticks. It only inspects the guest texture in memory.

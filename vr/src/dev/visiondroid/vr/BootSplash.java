@@ -119,6 +119,29 @@ final class BootSplash {
         pen.setColor(0xB8FFFFFF);
         c.drawCircle(144f, cy, 4.6f, pen);
 
+        // 5. Direct finger-touch proximity hover ring [160..192]: crisp cyan-tinted ring + pinpoint center
+        pen.setStyle(Paint.Style.STROKE);
+        pen.setStrokeWidth(3.6f);
+        pen.setColor(0x520D2234);
+        c.drawCircle(176f, cy, 11.4f, pen);
+        pen.setStrokeWidth(2.2f);
+        pen.setColor(0xF09CE8FF);
+        c.drawCircle(176f, cy, 11.0f, pen);
+        pen.setStyle(Paint.Style.FILL);
+        pen.setColor(0xE0FFFFFF);
+        c.drawCircle(176f, cy, 2.8f, pen);
+
+        // 6. Direct finger-touch active press [192..224]: bright aqua-white tactile contact point
+        pen.setStyle(Paint.Style.FILL);
+        pen.setColor(0x7848E0FF);
+        c.drawCircle(208f, cy, 13.0f, pen);
+        pen.setColor(0xFFFFFFFF);
+        c.drawCircle(208f, cy, 7.8f, pen);
+        pen.setStyle(Paint.Style.STROKE);
+        pen.setStrokeWidth(2.0f);
+        pen.setColor(0xF0C8F6FF);
+        c.drawCircle(208f, cy, 11.6f, pen);
+
         // Overhead frosted-glass control pills (revealed only when glancing upward)
         final String[] labels = {"退出到 Quest", "居中视野", "返回主屏"};
         final int[] accents = {0xFFFF7A70, 0xFF85DBFF, 0xFFA8F0C6};

@@ -120,5 +120,70 @@ int main() {
     pp.end_capture();
     assert(pp.visible && !pp.captured && pp.x == 640 && pp.y == 900);
   }
+  // Near-field direct finger touch geometry probes (6DoF, flat quad, curved cylinder)
+  {
+    float du = 0, dv = 0, dist = 0;
+    // Extended index finger approaching 6DoF virtual keyboard plane at z=-0.48m
+    assert(probe_direct_touch_6dof(0.0f, -0.05f, -0.42f,  // tip
+                                   0.0f, -0.05f, -0.35f,  // mcp (7 cm behind tip)
+                                   0, 0, 0, 0, 0, 0, 1,
+                                   kVisionOsTanH, kVisionOsTanV, kDirectTouchPlaneZ,
+                                   du, dv, dist));
+    assert(std::abs(du - 0.5f) < 1e-4f && dv > 0.5f && std::abs(dist - 0.06f) < 1e-4f);
+    // Curled finger (tip behind MCP) must be rejected
+    assert(!probe_direct_touch_6dof(0.0f, 0.0f, -0.35f, 0.0f, 0.0f, -0.42f,
+                                    0, 0, 0, 0, 0, 0, 1,
+                                    kVisionOsTanH, kVisionOsTanV, kDirectTouchPlaneZ,
+                                    du, dv, dist));
+    // Short stub vector (< 4 cm) rejected
+    assert(!probe_direct_touch_6dof(0.0f, 0.0f, -0.42f, 0.0f, 0.0f, -0.40f,
+                                    0, 0, 0, 0, 0, 0, 1,
+                                    kVisionOsTanH, kVisionOsTanV, kDirectTouchPlaneZ,
+                                    du, dv, dist));
+    // Flat quad probe
+    SpatialQuadPose quad{};
+    assert(probe_direct_touch_quad(0.0f, 0.0f, kQuadPlaneZ + 0.04f, quad, du, dv, dist));
+    assert(std::abs(du - 0.5f) < 1e-4f && std::abs(dv - 0.5f) < 1e-4f && std::abs(dist - 0.04f) < 1e-4f);
+    // Curved cylinder probe
+    const float aspect = 1600.0f / 1440.0f;
+    assert(probe_direct_touch_cylinder(0.0f, 0.0f, quad.cz + 0.03f, quad, aspect, du, dv, dist));
+    assert(std::abs(du - 0.5f) < 1e-4f && std::abs(dv - 0.5f) < 1e-4f && std::abs(dist - 0.03f) < 1e-3f);
+  }
+  // Dual-hand DirectPokeTracker state machine (arming, hysteresis, pop-in guard, pinch guard, multi-finger)
+  {
+    DirectPokeTracker r_poke{}, l_poke{};
+    r_poke.finger_id = 0;
+    l_poke.finger_id = 1;
+    // Tracking pop-in directly behind plane must NEVER click without front approach
+    assert(r_poke.update(true, false, 0.5f, 0.7f, -0.01f, 1600, 1440, 100).action == TouchAction::None);
+    assert(!r_poke.pressed && !r_poke.armed);
+    // Approach in front hover zone for >= 20ms arms the finger
+    assert(r_poke.update(true, false, 0.5f, 0.7f, 0.08f, 1600, 1440, 120).action == TouchAction::None);
+    assert(r_poke.active && !r_poke.armed);
+    assert(r_poke.update(true, false, 0.5f, 0.7f, 0.05f, 1600, 1440, 145).action == TouchAction::None);
+    assert(r_poke.armed && r_poke.proximity > 0.5f);
+    // Cross press threshold -> Down on finger 0
+    auto d0 = r_poke.update(true, false, 0.5f, 0.7f, 0.005f, 1600, 1440, 160);
+    assert(d0.action == TouchAction::Down && d0.finger == 0 && r_poke.pressed);
+    // Simultaneous left-hand approach & press -> Down on finger 1 without affecting finger 0
+    assert(l_poke.update(true, false, 0.3f, 0.7f, 0.07f, 1600, 1440, 160).action == TouchAction::None);
+    assert(l_poke.update(true, false, 0.3f, 0.7f, 0.04f, 1600, 1440, 185).action == TouchAction::None);
+    auto d1 = l_poke.update(true, false, 0.3f, 0.7f, 0.004f, 1600, 1440, 195);
+    assert(d1.action == TouchAction::Down && d1.finger == 1 && l_poke.pressed && r_poke.pressed);
+    // Hysteresis: pulling back to 0.018m stays pressed (< kDirectReleaseDist=0.026m)
+    assert(r_poke.update(true, false, 0.5f, 0.7f, 0.018f, 1600, 1440, 200).action == TouchAction::None);
+    assert(r_poke.pressed);
+    // Pull back past 0.026m -> Up on finger 0, immediately re-armed for rapid typing
+    auto u0 = r_poke.update(true, false, 0.5f, 0.7f, 0.032f, 1600, 1440, 215);
+    assert(u0.action == TouchAction::Up && u0.finger == 0 && !r_poke.pressed && r_poke.armed);
+    // Brief tracking drop (<60ms) on finger 1 holds contact; longer drop releases cleanly
+    assert(l_poke.update(false, false, 0, 0, 0, 1600, 1440, 230).action == TouchAction::None);
+    assert(l_poke.pressed);
+    auto u1 = l_poke.update(false, false, 0, 0, 0, 1600, 1440, 280);
+    assert(u1.action == TouchAction::Up && u1.finger == 1 && !l_poke.pressed);
+    // Pinching while hovering disarms direct poke so far-field pinch isn't hijacked
+    assert(r_poke.update(true, true, 0.5f, 0.7f, 0.04f, 1600, 1440, 300).action == TouchAction::None);
+    assert(!r_poke.active && !r_poke.armed);
+  }
   puts("Spatial input tests passed");
 }

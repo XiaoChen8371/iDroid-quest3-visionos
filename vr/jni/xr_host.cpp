@@ -75,9 +75,10 @@ int64_t monotonic_ms() {
 // and smooth continuous drag/swipe gestures.
 class PanelInputClient {
  public:
-  enum class Kind { TouchDown, TouchMove, TouchUp, HomeKey };
+  enum class Kind { TouchDown, TouchMove, TouchUp, TouchCancel, HomeKey };
   struct Event {
     Kind kind;
+    uint32_t finger = 0;
     float u = 0.0f;
     float v = 0.0f;
     int64_t time_ns = 0;
@@ -107,6 +108,7 @@ class PanelInputClient {
   void push_touch(const idroid_vr::TouchEvent& ev, bool place_window = false) {
     if (ev.action == idroid_vr::TouchAction::None) return;
     Event item{};
+    item.finger = std::min<uint32_t>(ev.finger, 4u);
     item.u = std::clamp(ev.u, 0.0f, 1.0f);
     item.v = std::clamp(ev.v, 0.0f, 1.0f);
     item.time_ns = monotonic_ns();
@@ -117,6 +119,7 @@ class PanelInputClient {
       case idroid_vr::TouchAction::Down: item.kind = Kind::TouchDown; break;
       case idroid_vr::TouchAction::Move: item.kind = Kind::TouchMove; break;
       case idroid_vr::TouchAction::Up: item.kind = Kind::TouchUp; break;
+      case idroid_vr::TouchAction::Cancel: item.kind = Kind::TouchCancel; break;
       default: return;
     }
     enqueue(item);
@@ -179,8 +182,9 @@ class PanelInputClient {
   void enqueue(const Event& item) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!running_) return;
-    // Coalesce consecutive TouchMove events if the sender is momentarily busy, never dropping edges.
-    if (item.kind == Kind::TouchMove && !queue_.empty() && queue_.back().kind == Kind::TouchMove) {
+    // Coalesce consecutive TouchMove events for the same finger if busy, never dropping edges.
+    if (item.kind == Kind::TouchMove && !queue_.empty() &&
+        queue_.back().kind == Kind::TouchMove && queue_.back().finger == item.finger) {
       queue_.back() = item;
     } else {
       if (queue_.size() > 64 && item.kind == Kind::TouchMove) return;
@@ -290,7 +294,7 @@ class PanelInputClient {
     return send_all(pkt, sizeof(pkt));
   }
 
-  bool send_touch_packet(uint32_t phase, float u, float v, int64_t time_ns) {
+  bool send_touch_packet(uint32_t finger, uint32_t phase, float u, float v, int64_t time_ns) {
     uint32_t pkt[10]{};
     const uint64_t ts = static_cast<uint64_t>(time_ns);
     pkt[0] = kTimeMagic;
@@ -299,7 +303,7 @@ class PanelInputClient {
     pkt[3] = 0;
     pkt[4] = 0;
     pkt[5] = kTouchMagic;
-    pkt[6] = 0;  // finger 0
+    pkt[6] = std::min<uint32_t>(finger, 4u);
     pkt[7] = phase;
     memcpy(&pkt[8], &u, sizeof(float));
     memcpy(&pkt[9], &v, sizeof(float));
@@ -314,35 +318,40 @@ class PanelInputClient {
       usleep(60000);
       return send_all(up, sizeof(up));
     }
+    const uint32_t fi = std::min<uint32_t>(ev.finger, 4u);
     uint32_t phase = 0;
     int64_t stamp_ns = ev.time_ns;
     if (ev.kind == Kind::TouchDown) {
-      // Keep a brief inter-tap gap so rapid sequential keyboard taps never collide in UIKit.
-      if (last_up_ns_ > 0) {
-        const int64_t gap_us = (monotonic_ns() - last_up_ns_) / 1000;
-        if (gap_us >= 0 && gap_us < 32000) {
-          usleep(static_cast<useconds_t>(32000 - gap_us));
+      // Keep a brief per-finger inter-tap gap so rapid sequential taps on the same finger
+      // never collide in UIKit, without stalling simultaneous multi-finger typing.
+      if (last_up_ns_[fi] > 0) {
+        const int64_t gap_us = (monotonic_ns() - last_up_ns_[fi]) / 1000;
+        if (gap_us >= 0 && gap_us < 28000) {
+          usleep(static_cast<useconds_t>(28000 - gap_us));
           stamp_ns = monotonic_ns();
         }
       }
-      last_down_ns_ = monotonic_ns();
+      last_down_ns_[fi] = monotonic_ns();
       phase = 0;
     } else if (ev.kind == Kind::TouchMove) {
       phase = 1;
+    } else if (ev.kind == Kind::TouchCancel) {
+      last_up_ns_[fi] = monotonic_ns();
+      phase = 3;
     } else {
-      // Ensure quick taps stay down at least 72ms (~4 frames at 60Hz) so visionOS UI animations
+      // Ensure quick taps stay down at least 55ms (>3 frames at 60Hz) so visionOS UI animations
       // and keyboard key presses never coalesce Down+Up into a dropped tap.
-      if (!ev.was_drag && last_down_ns_ > 0) {
-        const int64_t held_us = (monotonic_ns() - last_down_ns_) / 1000;
-        if (held_us >= 0 && held_us < 72000) {
-          usleep(static_cast<useconds_t>(72000 - held_us));
+      if (!ev.was_drag && last_down_ns_[fi] > 0) {
+        const int64_t held_us = (monotonic_ns() - last_down_ns_[fi]) / 1000;
+        if (held_us >= 0 && held_us < 55000) {
+          usleep(static_cast<useconds_t>(55000 - held_us));
           stamp_ns = monotonic_ns();
         }
       }
-      last_up_ns_ = monotonic_ns();
+      last_up_ns_[fi] = monotonic_ns();
       phase = 2;
     }
-    return send_touch_packet(phase, ev.u, ev.v, stamp_ns);
+    return send_touch_packet(fi, phase, ev.u, ev.v, stamp_ns);
   }
 
   void run() {
@@ -430,8 +439,8 @@ class PanelInputClient {
   std::thread worker_;
   bool running_ = false;
   int sock_ = -1;
-  int64_t last_down_ns_ = 0;
-  int64_t last_up_ns_ = 0;
+  int64_t last_down_ns_[5]{};
+  int64_t last_up_ns_[5]{};
   int64_t last_connect_fail_ms_ = 0;
   bool has_pending_pose_ = false;
   float pending_pos_[3]{};
@@ -454,15 +463,26 @@ struct ImportedBuffer {
   VkDeviceMemory memory = VK_NULL_HANDLE;
 };
 
+struct RetiredVk {
+  VkImage image = VK_NULL_HANDLE;
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+};
+
 struct DisplayState {
   std::mutex mu;
   int listen_fd = -1;
   int client_fd = -1;
   ImportedBuffer buffers[kMaxBuffers];
-  int latest_idx = -1;
-  uint32_t latest_seq = 0;
+  std::vector<RetiredVk> retired_vk;
+  // Decoupled ready vs pending presentation slots: pending holds the newest frame whose
+  // acquire fence may still be in flight on Turnip; ready holds the last GPU-complete frame
+  // so xr_main_thread never blocks or flashes a transparent blank frame while waiting.
+  int ready_idx = -1;
+  uint32_t ready_seq = 0;
+  int pending_idx = -1;
+  uint32_t pending_seq = 0;
+  int pending_acquire_fence = -1;
   uint64_t frame_count = 0;
-  int latest_acquire_fence = -1;
   bool dirty = false;
 };
 
@@ -512,8 +532,31 @@ void destroy_imported_vk(ImportedBuffer& b) {
   }
 }
 
+// Queues Vulkan handles for destruction on the XR thread after the GPU fence retires.
+// Never call vkDestroyImage/vkFreeMemory directly from display_link_thread.
+void retire_imported_vk_locked(ImportedBuffer& b) {
+  if (b.image != VK_NULL_HANDLE || b.memory != VK_NULL_HANDLE) {
+    g_disp.retired_vk.push_back({b.image, b.memory});
+    b.image = VK_NULL_HANDLE;
+    b.memory = VK_NULL_HANDLE;
+  }
+}
+
+void flush_retired_vk() {
+  std::vector<RetiredVk> batch;
+  {
+    std::lock_guard<std::mutex> lk(g_disp.mu);
+    batch.swap(g_disp.retired_vk);
+  }
+  if (g_vk_device == VK_NULL_HANDLE) return;
+  for (auto& r : batch) {
+    if (r.image != VK_NULL_HANDLE) vkDestroyImage(g_vk_device, r.image, nullptr);
+    if (r.memory != VK_NULL_HANDLE) vkFreeMemory(g_vk_device, r.memory, nullptr);
+  }
+}
+
 void release_buffer_slot(ImportedBuffer& b) {
-  destroy_imported_vk(b);
+  retire_imported_vk_locked(b);
   if (b.ahb) {
     AHardwareBuffer_release(b.ahb);
     b.ahb = nullptr;
@@ -714,14 +757,15 @@ void* display_link_thread(void*) {
             }
           }
           if (found >= 0) {
-            if (g_disp.latest_idx >= 0) {
-              old_seq = g_disp.latest_seq;
+            if (g_disp.pending_idx >= 0) {
+              // Drop superseded unconsumed pending frame and ACK it immediately so gpu-host never stalls.
+              old_seq = g_disp.pending_seq;
               had_old = true;
             }
-            if (g_disp.latest_acquire_fence >= 0) close(g_disp.latest_acquire_fence);
-            g_disp.latest_idx = found;
-            g_disp.latest_seq = seq;
-            g_disp.latest_acquire_fence = fence;
+            if (g_disp.pending_acquire_fence >= 0) close(g_disp.pending_acquire_fence);
+            g_disp.pending_idx = found;
+            g_disp.pending_seq = seq;
+            g_disp.pending_acquire_fence = fence;
             g_disp.frame_count++;
             g_disp.dirty = true;
           } else {
@@ -738,11 +782,14 @@ void* display_link_thread(void*) {
     LOGI("Display link client disconnected");
     {
       std::lock_guard<std::mutex> lk(g_disp.mu);
-      if (g_disp.latest_acquire_fence >= 0) {
-        close(g_disp.latest_acquire_fence);
-        g_disp.latest_acquire_fence = -1;
+      if (g_disp.pending_acquire_fence >= 0) {
+        close(g_disp.pending_acquire_fence);
+        g_disp.pending_acquire_fence = -1;
       }
-      g_disp.latest_idx = -1;
+      g_disp.ready_idx = -1;
+      g_disp.ready_seq = 0;
+      g_disp.pending_idx = -1;
+      g_disp.pending_seq = 0;
       g_disp.frame_count = 0;
       g_disp.client_fd = -1;
       for (int i = 0; i < kMaxBuffers; ++i) release_buffer_slot(g_disp.buffers[i]);
@@ -772,6 +819,7 @@ void transition_image(VkCommandBuffer cmd, VkImage img, VkImageLayout old_l, VkI
 struct QuadReadback {
   VkBuffer buffer{};
   VkDeviceMemory memory{};
+  void* mapped = nullptr;
   static constexpr auto request = "/data/data/dev.visiondroid.vr/cache/capture-quad";
   static constexpr auto output = "/data/data/dev.visiondroid.vr/cache/quad.rgba";
   static constexpr size_t bytes = kQuadWidth * kQuadHeight * 4;
@@ -780,7 +828,7 @@ struct QuadReadback {
     if (access(request, F_OK) != 0 || unlink(request) != 0) return false;
     return allocate(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
   }
-  bool allocate(size_t size, VkBufferUsageFlags usage) {
+  bool allocate(size_t size, VkBufferUsageFlags usage, bool persistent_map = false) {
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     info.size = size;
     info.usage = usage;
@@ -796,23 +844,43 @@ struct QuadReadback {
         alloc.memoryTypeIndex = i;
         alloc.allocationSize = req.size;
         if (vkAllocateMemory(g_vk_device, &alloc, nullptr, &memory) != VK_SUCCESS) continue;
-        return vkBindBufferMemory(g_vk_device, buffer, memory, 0) == VK_SUCCESS;
+        if (vkBindBufferMemory(g_vk_device, buffer, memory, 0) != VK_SUCCESS) {
+          vkFreeMemory(g_vk_device, memory, nullptr);
+          memory = VK_NULL_HANDLE;
+          continue;
+        }
+        if (persistent_map) {
+          if (vkMapMemory(g_vk_device, memory, 0, size, 0, &mapped) != VK_SUCCESS) {
+            mapped = nullptr;
+            reset();
+            return false;
+          }
+        }
+        return true;
       }
     }
     return false;
   }
   void save() {
-    void* data = nullptr;
-    if (vkMapMemory(g_vk_device, memory, 0, bytes, 0, &data) != VK_SUCCESS) return;
+    void* data = mapped;
+    bool temp_map = false;
+    if (!data) {
+      if (vkMapMemory(g_vk_device, memory, 0, bytes, 0, &data) != VK_SUCCESS) return;
+      temp_map = true;
+    }
     if (FILE* file = fopen(output, "wb")) {
       const size_t n = fwrite(data, 1, bytes, file);
       fclose(file);
       LOGI("Quad capture bytes=%zu", n);
     }
-    vkUnmapMemory(g_vk_device, memory);
+    if (temp_map) vkUnmapMemory(g_vk_device, memory);
   }
   void reset() {
     if (g_vk_device != VK_NULL_HANDLE) {
+      if (mapped && memory) {
+        vkUnmapMemory(g_vk_device, memory);
+        mapped = nullptr;
+      }
       if (buffer) {
         vkDestroyBuffer(g_vk_device, buffer, nullptr);
         buffer = VK_NULL_HANDLE;
@@ -822,6 +890,7 @@ struct QuadReadback {
         memory = VK_NULL_HANDLE;
       }
     }
+    mapped = nullptr;
   }
   ~QuadReadback() { reset(); }
 };
@@ -861,8 +930,12 @@ struct PreviewControls {
   idroid_vr::HandGestureEdge hand_edges;
   idroid_vr::HandChoice choice;
   idroid_vr::PinchLatch right_latch, left_latch;
+  idroid_vr::DirectPokeTracker direct_poke[2];
   idroid_vr::ExitHold exit_buttons;
   int hand_bits = 0, aim_bits = 0, fallback_bits = 0;
+  int direct_bits = 0;
+  bool direct_mode = false;
+  uint64_t direct_tap_count = 0;
   int64_t last_controller_ms = -1000;
   idroid_vr::PinchPointer pinch_pointer;
   idroid_vr::HandleTarget handle;
@@ -905,6 +978,9 @@ struct PreviewControls {
   float test_gaze_quat[4]{0.0f, 0.0f, 0.0f, 1.0f};
   PanelInputClient panel_input;
   int x = -1, y = -1;
+  int x2 = -1, y2 = -1;
+  bool pointer2_pressed = false;
+  float direct_prox[2]{0.0f, 0.0f};
   bool skip_pressed = false;
   bool last_home = false;
   bool last_recenter = false;
@@ -1076,6 +1152,8 @@ struct PreviewControls {
 
   void init(XrInstance instance, XrSession session, bool enable_hands, bool enable_aim,
             bool enable_cylinder) {
+    direct_poke[0].finger_id = 0;
+    direct_poke[1].finger_id = 1;
     load_display_mode(enable_cylinder);
     quad_pose.distance = enable_cylinder ? idroid_vr::kCylinderDefaultDistance
                                          : idroid_vr::kQuadDefaultDistance;
@@ -1203,7 +1281,17 @@ struct PreviewControls {
   }
 
   bool is_touching() const {
-    return pointer_pressed || touch_tracker.is_down || stick_scroller.active;
+    return pointer_pressed || pointer2_pressed || touch_tracker.is_down || stick_scroller.active ||
+           direct_poke[0].gesture.is_down || direct_poke[1].gesture.is_down;
+  }
+
+  void release_direct_touches() {
+    for (int i = 0; i < 2; ++i) {
+      panel_input.push_touch(direct_poke[i].release(kQuadWidth, kQuadHeight));
+    }
+    direct_mode = false;
+    direct_bits = 0;
+    direct_prox[0] = direct_prox[1] = 0.0f;
   }
 
   struct ControllerSample {
@@ -1325,6 +1413,9 @@ struct PreviewControls {
     float middle_strength = 0.0f;
     bool menu_pressed = false;
     bool system_gesture = false;
+    bool direct_valid = false;
+    float direct_u = 0.0f, direct_v = 0.0f;
+    float direct_dist = idroid_vr::kDirectHoverMaxDist;
   };
 
   HandSample sample_hand(XrHandTrackerEXT tracker, XrSpace local, XrTime time) {
@@ -1432,6 +1523,30 @@ struct PreviewControls {
       out.index_pinching |= dist < 0.022f;
       out.index_strength = std::max(out.index_strength, std::clamp((0.043f - dist) / 0.028f, 0.0f, 1.0f));
     }
+    // Near-field direct fingertip collision probe for virtual keyboard typing & direct taps.
+    if ((index.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) &&
+        !out.system_gesture && !out.menu_pressed) {
+      const auto& tip = index.pose.position;
+      if (use_projection_6dof && snapshot.visual == idroid_vr::SplashVisual::Active && last_head_valid) {
+        if (knuckle.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) {
+          const auto& mcp = knuckle.pose.position;
+          const auto& hp = last_head_pose.position;
+          const auto cam = camera_orientation();
+          out.direct_valid = idroid_vr::probe_direct_touch_6dof(
+              tip.x, tip.y, tip.z, mcp.x, mcp.y, mcp.z, hp.x, hp.y, hp.z,
+              cam.x, cam.y, cam.z, cam.w, idroid_vr::kVisionOsTanH, idroid_vr::kVisionOsTanV,
+              idroid_vr::kDirectTouchPlaneZ, out.direct_u, out.direct_v, out.direct_dist);
+        }
+      } else if (use_cylinder) {
+        out.direct_valid = idroid_vr::probe_direct_touch_cylinder(
+            tip.x, tip.y, tip.z, quad_pose, kQuadAspect,
+            out.direct_u, out.direct_v, out.direct_dist);
+      } else {
+        out.direct_valid = idroid_vr::probe_direct_touch_quad(
+            tip.x, tip.y, tip.z, quad_pose,
+            out.direct_u, out.direct_v, out.direct_dist);
+      }
+    }
     return out;
   }
 
@@ -1468,7 +1583,10 @@ struct PreviewControls {
 
   void update(XrSession session, XrSpace local, XrSpace view_space, XrTime time, uint64_t tick) {
     x = y = -1;
+    x2 = y2 = -1;
     pointer_pressed = false;
+    pointer2_pressed = false;
+    direct_prox[0] = direct_prox[1] = 0.0f;
     if (tick % 15 == 0) poll_flag();
     if (tick % 10 == 0) poll_test_pose();
     const int64_t now_ms = monotonic_ms();
@@ -1563,7 +1681,8 @@ struct PreviewControls {
                  c.stick_click_down || std::hypot(c.stick_x,c.stick_y) > .25f;
         };
         if (engaged(rc) || engaged(lc)) last_controller_ms = now_ms;
-        const bool hand_point = rh.hit || lh.hit || hand_edges.select_held;
+        const bool hand_point = rh.hit || lh.hit || rh.direct_valid || lh.direct_valid ||
+                                hand_edges.select_held || direct_mode;
         touch_active = allow_controls && (rc.ray_valid || lc.ray_valid || engaged(rc) || engaged(lc)) &&
                        (!hand_point || now_ms - last_controller_ms < 350);
         if (rc.ray_valid && !lc.ray_valid) {
@@ -1675,11 +1794,81 @@ struct PreviewControls {
                                                  rh.index_strength, now_ms);
     const bool left_press = left_latch.observe(allow_hands && lh.hit, lh.index_pinching,
                                                lh.index_strength, now_ms);
-    // Keep one hand in control throughout a pinch.
+    // Keep one hand in control throughout a far-field pinch, or allow dual-hand
+    // near-field direct finger touch (for direct virtual keyboard typing & UI taps).
     if (allow_controls && !touch_active &&
         (hand_profile || right_hand != XR_NULL_HANDLE || left_hand != XR_NULL_HANDLE)) {
       quad_pose.end_grab();
       panel_input.push_touch(stick_scroller.release_if_active());
+
+      bool handled_direct = false;
+      if (snapshot.visual == idroid_vr::SplashVisual::Active && !hand_edges.select_held) {
+        const HandSample* hs[2] = {&rh, &lh};
+        idroid_vr::TouchEvent dev[2]{};
+        for (int s = 0; s < 2; ++s) {
+          const bool pinch_now = hs[s]->index_pinching || hs[s]->index_strength > 0.45f;
+          const bool probe_ok = hs[s]->tracked && hs[s]->direct_valid &&
+                                !hs[s]->system_gesture && !hs[s]->menu_pressed;
+          dev[s] = direct_poke[s].update(probe_ok, pinch_now, hs[s]->direct_u, hs[s]->direct_v,
+                                         hs[s]->direct_dist, kQuadWidth, kQuadHeight, now_ms);
+        }
+        direct_bits = (direct_poke[0].active ? 1 : 0) | (direct_poke[1].active ? 2 : 0);
+        if (direct_bits != 0 || dev[0].action != idroid_vr::TouchAction::None ||
+            dev[1].action != idroid_vr::TouchAction::None) {
+          handled_direct = true;
+          if (!direct_mode) {
+            panel_input.push_touch(touch_tracker.release_if_down(kQuadWidth, kQuadHeight));
+            pinch_pointer.reset();
+            selected_pointer = -1;
+            hand_edges.update_select(false, false, 0.0f);
+            cursor_smoother.reset();
+            direct_mode = true;
+            if (last_input_source != 5) {
+              last_input_source = 5;
+              LOGI("Input source -> Quest 3 Direct Finger Touch");
+            }
+          }
+          for (int s = 0; s < 2; ++s) {
+            if (dev[s].action == idroid_vr::TouchAction::Up) {
+              ++direct_tap_count;
+              if (dev[s].was_drag) ++drag_count; else ++tap_count;
+            }
+            panel_input.push_touch(dev[s]);
+          }
+          // Order primary cursor dot by whichever fingertip is pressing or closest to the panel.
+          int first = -1, second = -1;
+          if (direct_poke[0].active && direct_poke[1].active) {
+            const bool left_pri = (direct_poke[1].pressed && !direct_poke[0].pressed) ||
+                                  (direct_poke[1].pressed == direct_poke[0].pressed &&
+                                   direct_poke[1].dist < direct_poke[0].dist);
+            first = left_pri ? 1 : 0;
+            second = 1 - first;
+          } else if (direct_poke[0].active) {
+            first = 0;
+          } else if (direct_poke[1].active) {
+            first = 1;
+          }
+          if (first >= 0) {
+            x = std::clamp(int(std::lround(direct_poke[first].px)), 0, int(kQuadWidth) - 1);
+            y = std::clamp(int(std::lround(direct_poke[first].py)), 0, int(kQuadHeight) - 1);
+            pointer_pressed = direct_poke[first].pressed;
+            direct_prox[0] = direct_poke[first].proximity;
+            selected_pointer = first;
+          }
+          if (second >= 0) {
+            x2 = std::clamp(int(std::lround(direct_poke[second].px)), 0, int(kQuadWidth) - 1);
+            y2 = std::clamp(int(std::lround(direct_poke[second].py)), 0, int(kQuadHeight) - 1);
+            pointer2_pressed = direct_poke[second].pressed;
+            direct_prox[1] = direct_poke[second].proximity;
+          }
+        } else if (direct_mode) {
+          direct_mode = false;
+        }
+      } else if (direct_mode || direct_poke[0].active || direct_poke[1].active) {
+        release_direct_touches();
+      }
+
+      if (!handled_direct) {
       const int owner = choice.choose(rh.hit || (hand_edges.select_held && rh.plane_valid),
           lh.hit || (hand_edges.select_held && lh.plane_valid),
           right_press, left_press,
@@ -1752,12 +1941,15 @@ struct PreviewControls {
         panel_input.push_touch(event, handle_grab);
         if (home_edge) panel_input.push_home();
       }
+      }
     } else if (touch_active) {
+      release_direct_touches();
       pinch_pointer.reset();
       selected_pointer = -1;
       hand_edges.update_select(false, false, 0.0f);
       hand_edges.update_home(false, false, 0.0f, 0.0f, false);
     } else {
+      release_direct_touches();
       pinch_pointer.reset();
       selected_pointer = -1;
       hand_edges = {};
@@ -1912,17 +2104,37 @@ struct PreviewControls {
 // Lightweight boot-only Home Screen probe: checks a 640x360 center crop once per ~1s while
 // showing the boot logo so gpu-host never needs IDROID_TEST_READBACK=1 during normal use.
 // Freed completely as soon as the Home Screen becomes active.
-// The fence, sequence and buffer must refer to the same presentation.
-bool consume_ready_fence_locked() {
-  int& fd = g_disp.latest_acquire_fence;
-  if (fd < 0) return true;
-  pollfd fp{fd, POLLIN, 0};
-  int result;
-  do { result = poll(&fp, 1, 10); } while (result < 0 && errno == EINTR);
-  if (result <= 0 || !(fp.revents & POLLIN)) return false;
-  close(fd);
-  fd = -1;
-  return true;
+// Non-blocking promotion from pending (Turnip in-flight) -> ready (GPU complete).
+// Never blocks xrEndFrame or wipes the swapchain if the newest frame's fence is still busy.
+bool promote_ready_frame_locked(int& out_ack_fd, uint32_t& out_ack_seq, bool& out_has_ack) {
+  out_ack_fd = -1;
+  out_ack_seq = 0;
+  out_has_ack = false;
+  if (g_disp.pending_idx >= 0) {
+    bool signaled = true;
+    if (g_disp.pending_acquire_fence >= 0) {
+      pollfd fp{g_disp.pending_acquire_fence, POLLIN, 0};
+      int r;
+      do { r = poll(&fp, 1, 0); } while (r < 0 && errno == EINTR);
+      signaled = (r == 1 && (fp.revents & POLLIN));
+    }
+    if (signaled) {
+      if (g_disp.pending_acquire_fence >= 0) {
+        close(g_disp.pending_acquire_fence);
+        g_disp.pending_acquire_fence = -1;
+      }
+      if (g_disp.ready_idx >= 0 && g_disp.ready_seq != g_disp.pending_seq) {
+        out_ack_fd = g_disp.client_fd;
+        out_ack_seq = g_disp.ready_seq;
+        out_has_ack = true;
+      }
+      g_disp.ready_idx = g_disp.pending_idx;
+      g_disp.ready_seq = g_disp.pending_seq;
+      g_disp.pending_idx = -1;
+      g_disp.pending_seq = 0;
+    }
+  }
+  return g_disp.ready_idx >= 0;
 }
 
 struct AutoHomeProbe {
@@ -1953,49 +2165,57 @@ struct AutoHomeProbe {
 
     uint64_t frame_count = 0;
     bool copied = false;
+    int ack_fd = -1;
+    uint32_t ack_seq = 0;
+    bool has_ack = false;
+    VkImage src_image = VK_NULL_HANDLE;
     {
       std::lock_guard<std::mutex> lk(g_disp.mu);
-      if (g_disp.latest_idx < 0 || !consume_ready_fence_locked()) return;
+      if (!promote_ready_frame_locked(ack_fd, ack_seq, has_ack)) return;
       frame_count = g_disp.frame_count;
-      ImportedBuffer& src = g_disp.buffers[g_disp.latest_idx];
+      ImportedBuffer& src = g_disp.buffers[g_disp.ready_idx];
       if (!ensure_imported_vk(src) || src.image == VK_NULL_HANDLE) return;
       if (src.width < static_cast<uint32_t>(kOffsetX) + kWidth ||
           src.height < static_cast<uint32_t>(kOffsetY) + kHeight) {
         return;
       }
-
-      vkWaitForFences(g_vk_device, 1, &g_vk_fence, VK_TRUE, UINT64_MAX);
-      vkResetFences(g_vk_device, 1, &g_vk_fence);
-      vkResetCommandBuffer(g_vk_cmd, 0);
-
-      VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-      bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-      vkBeginCommandBuffer(g_vk_cmd, &bi);
-
-      transition_image(g_vk_cmd, src.image, VK_IMAGE_LAYOUT_UNDEFINED,
-                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, VK_ACCESS_TRANSFER_READ_BIT,
-                       VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-      VkBufferImageCopy region{};
-      region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-      region.imageOffset = {kOffsetX, kOffsetY, 0};
-      region.imageExtent = {kWidth, kHeight, 1};
-      vkCmdCopyImageToBuffer(g_vk_cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                             staging.buffer, 1, &region);
-      VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-      barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-      barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-      vkCmdPipelineBarrier(g_vk_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                           0, 1, &barrier, 0, nullptr, 0, nullptr);
-      vkEndCommandBuffer(g_vk_cmd);
-
-      VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-      si.commandBufferCount = 1;
-      si.pCommandBuffers = &g_vk_cmd;
-      if (vkQueueSubmit(g_vk_queue, 1, &si, g_vk_fence) == VK_SUCCESS) {
-        vkWaitForFences(g_vk_device, 1, &g_vk_fence, VK_TRUE, UINT64_MAX);
-        copied = true;
-      }
+      src_image = src.image;
     }
+    if (has_ack) send_released_ack(ack_fd, ack_seq);
+    if (src_image == VK_NULL_HANDLE) return;
+
+    vkWaitForFences(g_vk_device, 1, &g_vk_fence, VK_TRUE, UINT64_MAX);
+    vkResetFences(g_vk_device, 1, &g_vk_fence);
+    vkResetCommandBuffer(g_vk_cmd, 0);
+
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(g_vk_cmd, &bi);
+
+    transition_image(g_vk_cmd, src_image, VK_IMAGE_LAYOUT_UNDEFINED,
+                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, VK_ACCESS_TRANSFER_READ_BIT,
+                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageOffset = {kOffsetX, kOffsetY, 0};
+    region.imageExtent = {kWidth, kHeight, 1};
+    vkCmdCopyImageToBuffer(g_vk_cmd, src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           staging.buffer, 1, &region);
+    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(g_vk_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                         0, 1, &barrier, 0, nullptr, 0, nullptr);
+    vkEndCommandBuffer(g_vk_cmd);
+
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &g_vk_cmd;
+    if (vkQueueSubmit(g_vk_queue, 1, &si, g_vk_fence) == VK_SUCCESS) {
+      vkWaitForFences(g_vk_device, 1, &g_vk_fence, VK_TRUE, UINT64_MAX);
+      copied = true;
+    }
+    flush_retired_vk();
     if (!copied) return;
 
     void* ptr = nullptr;
@@ -2160,58 +2380,66 @@ void render_quad_frame(PreviewControls& controls, VkImage dst_image, VkFormat ds
                    VK_PIPELINE_STAGE_TRANSFER_BIT);
 
   bool copied = false;
-  // Keep imported storage alive until the transfer fence retires.
-  std::unique_lock<std::mutex> frame_lock(g_disp.mu, std::defer_lock);
+  // Snapshot imported VkImage under brief lock; retired VkImages are only destroyed in
+  // flush_retired_vk() after g_vk_fence signals, so display_link_thread never blocks on GPU wait.
+  VkImage src_image = VK_NULL_HANDLE;
+  uint32_t src_w = 0, src_h = 0;
+  VkFormat src_fmt = VK_FORMAT_UNDEFINED;
   if (!showing_splash) {
-    frame_lock.lock();
-    source_idx = g_disp.latest_idx;
-    source_seq = g_disp.latest_seq;
-    if (source_idx >= 0 && consume_ready_fence_locked()) {
-      ImportedBuffer& src = g_disp.buffers[g_disp.latest_idx];
+    std::lock_guard<std::mutex> lk(g_disp.mu);
+    source_idx = g_disp.ready_idx;
+    source_seq = g_disp.ready_seq;
+    if (source_idx >= 0) {
+      ImportedBuffer& src = g_disp.buffers[source_idx];
       if (ensure_imported_vk(src) && src.image != VK_NULL_HANDLE) {
-        transition_image(g_vk_cmd, src.image, VK_IMAGE_LAYOUT_UNDEFINED,
-                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, VK_ACCESS_TRANSFER_READ_BIT,
-                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        // The AHB already holds sRGB-encoded RGBA8 bytes (ADATASPACE_SRGB) while Vulkan imports it
-        // as UNORM. vkCmdCopyImage copies raw sRGB bytes bit-for-bit into the SRGB swapchain without
-        // applying a second linear->sRGB gamma encode (which vkCmdBlitImage UNORM->SRGB does).
-        const bool rgba_pair =
-            (src.format == VK_FORMAT_R8G8B8A8_UNORM || src.format == VK_FORMAT_R8G8B8A8_SRGB) &&
-            (dst_fmt == VK_FORMAT_R8G8B8A8_UNORM || dst_fmt == VK_FORMAT_R8G8B8A8_SRGB);
-        const bool bgra_pair =
-            (src.format == VK_FORMAT_B8G8R8A8_UNORM || src.format == VK_FORMAT_B8G8R8A8_SRGB) &&
-            (dst_fmt == VK_FORMAT_B8G8R8A8_UNORM || dst_fmt == VK_FORMAT_B8G8R8A8_SRGB);
-        if (src.width == dst_w && src.height == dst_h && (rgba_pair || bgra_pair)) {
-          if (!logged_copy_mode) {
-            logged_copy_mode = true;
-            LOGI("Using bit-exact vkCmdCopyImage for AHB (%ux%u fmt=%d -> dst fmt=%d)",
-                 src.width, src.height, static_cast<int>(src.format), static_cast<int>(dst_fmt));
-          }
-          VkImageCopy region{};
-          region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-          region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-          region.extent = {dst_w, dst_h, 1};
-          vkCmdCopyImage(g_vk_cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_image,
-                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-        } else {
-          if (!logged_copy_mode) {
-            logged_copy_mode = true;
-            LOGW("Falling back to vkCmdBlitImage for AHB (%ux%u fmt=%d -> %ux%u dst fmt=%d)",
-                 src.width, src.height, static_cast<int>(src.format), dst_w, dst_h,
-                 static_cast<int>(dst_fmt));
-          }
-          VkImageBlit blit{};
-          blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-          blit.srcOffsets[1] = {static_cast<int32_t>(src.width), static_cast<int32_t>(src.height), 1};
-          blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-          blit.dstOffsets[1] = {static_cast<int32_t>(dst_w), static_cast<int32_t>(dst_h), 1};
-          vkCmdBlitImage(g_vk_cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_image,
-                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
-        }
-        copied = true;
+        src_image = src.image;
+        src_w = src.width;
+        src_h = src.height;
+        src_fmt = src.format;
       }
     }
-    if (!copied) frame_lock.unlock();
+  }
+  if (src_image != VK_NULL_HANDLE) {
+    transition_image(g_vk_cmd, src_image, VK_IMAGE_LAYOUT_UNDEFINED,
+                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, VK_ACCESS_TRANSFER_READ_BIT,
+                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    // The AHB already holds sRGB-encoded RGBA8 bytes (ADATASPACE_SRGB) while Vulkan imports it
+    // as UNORM. vkCmdCopyImage copies raw sRGB bytes bit-for-bit into the SRGB swapchain without
+    // applying a second linear->sRGB gamma encode (which vkCmdBlitImage UNORM->SRGB does).
+    const bool rgba_pair =
+        (src_fmt == VK_FORMAT_R8G8B8A8_UNORM || src_fmt == VK_FORMAT_R8G8B8A8_SRGB) &&
+        (dst_fmt == VK_FORMAT_R8G8B8A8_UNORM || dst_fmt == VK_FORMAT_R8G8B8A8_SRGB);
+    const bool bgra_pair =
+        (src_fmt == VK_FORMAT_B8G8R8A8_UNORM || src_fmt == VK_FORMAT_B8G8R8A8_SRGB) &&
+        (dst_fmt == VK_FORMAT_B8G8R8A8_UNORM || dst_fmt == VK_FORMAT_B8G8R8A8_SRGB);
+    if (src_w == dst_w && src_h == dst_h && (rgba_pair || bgra_pair)) {
+      if (!logged_copy_mode) {
+        logged_copy_mode = true;
+        LOGI("Using bit-exact vkCmdCopyImage for AHB (%ux%u fmt=%d -> dst fmt=%d)",
+             src_w, src_h, static_cast<int>(src_fmt), static_cast<int>(dst_fmt));
+      }
+      VkImageCopy region{};
+      region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      region.extent = {dst_w, dst_h, 1};
+      vkCmdCopyImage(g_vk_cmd, src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_image,
+                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    } else {
+      if (!logged_copy_mode) {
+        logged_copy_mode = true;
+        LOGW("Falling back to vkCmdBlitImage for AHB (%ux%u fmt=%d -> %ux%u dst fmt=%d)",
+             src_w, src_h, static_cast<int>(src_fmt), dst_w, dst_h,
+             static_cast<int>(dst_fmt));
+      }
+      VkImageBlit blit{};
+      blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      blit.srcOffsets[1] = {static_cast<int32_t>(src_w), static_cast<int32_t>(src_h), 1};
+      blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      blit.dstOffsets[1] = {static_cast<int32_t>(dst_w), static_cast<int32_t>(dst_h), 1};
+      vkCmdBlitImage(g_vk_cmd, src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst_image,
+                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+    }
+    copied = true;
   }
 
   if (!copied) {
@@ -2229,14 +2457,14 @@ void render_quad_frame(PreviewControls& controls, VkImage dst_image, VkFormat ds
   const bool readback = tick % 30 == 0 && capture.prepare();
   using Target = idroid_vr::HandleTarget;
   // Sample only a small area of the guest texture, before OpenXR overlays.
-  // Share the existing transfer, submission and fence. No camera data.
+  // Share the existing transfer, submission and fence. Persistent map avoids map/unmap churn.
   auto& probe = controls.handle_pixels;
   bool inspect = copied && !readback && !controls.probe_failed && tick % 4 == 0 &&
-                 controls.last_input_source == 3 && controls.x >= 0 && controls.y >= 0 &&
-                 !controls.is_touching();
+                 controls.last_input_source == 3 && !controls.direct_mode &&
+                 controls.x >= 0 && controls.y >= 0 && !controls.is_touching();
   const int left = std::clamp(controls.x - Target::width/2, 0, int(dst_w)-Target::width);
   const int top = std::clamp(controls.y - Target::height/2, 0, int(dst_h)-Target::height);
-  if (inspect && !probe.buffer && !probe.allocate(Target::bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT)) {
+  if (inspect && !probe.buffer && !probe.allocate(Target::bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true)) {
     probe.reset();
     controls.probe_failed = true;
     inspect = false;
@@ -2275,14 +2503,14 @@ void render_quad_frame(PreviewControls& controls, VkImage dst_image, VkFormat ds
   si.pCommandBuffers = &g_vk_cmd;
   vkQueueSubmit(g_vk_queue, 1, &si, g_vk_fence);
   vkWaitForFences(g_vk_device, 1, &g_vk_fence, VK_TRUE, UINT64_MAX);
-  if (frame_lock.owns_lock()) frame_lock.unlock();
+  flush_retired_vk();
   if (readback) capture.save();
   if (inspect) {
-    void* data = nullptr;
-    if (vkMapMemory(g_vk_device, probe.memory, 0, Target::bytes, 0, &data) == VK_SUCCESS) {
-      controls.handle.inspect(static_cast<const uint8_t*>(data),left,top,monotonic_ms());
-      vkUnmapMemory(g_vk_device, probe.memory);
-    } else controls.probe_failed = true;
+    if (probe.mapped) {
+      controls.handle.inspect(static_cast<const uint8_t*>(probe.mapped), left, top, monotonic_ms());
+    } else {
+      controls.probe_failed = true;
+    }
   }
 }
 
@@ -2740,6 +2968,8 @@ void* xr_main_thread(void*) {
             controls.action_bits, (unsigned long long)controls.tap_count, (unsigned long long)controls.drag_count);
     fprintf(f, "handle_hover=%d\nhandle_grabs=%llu\n", controls.handle_hover,
             (unsigned long long)controls.handle_count);
+    fprintf(f, "direct_hands=%d\ndirect_taps=%llu\n", controls.direct_bits,
+            (unsigned long long)controls.direct_tap_count);
     fprintf(f, "gaze_sent=%llu\ntest_gaze=%d\nrefresh_hz=%.1f\n",
             static_cast<unsigned long long>(controls.panel_input.gaze_sent_count()),
             controls.has_test_gaze ? 1 : 0, requested_refresh_hz);
@@ -2841,6 +3071,7 @@ void* xr_main_thread(void*) {
     XrCompositionLayerQuad home_quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
     XrCompositionLayerQuad exit_quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
     XrCompositionLayerQuad dot_quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
+    XrCompositionLayerQuad dot_quad2{XR_TYPE_COMPOSITION_LAYER_QUAD};
     bool submitted_projection = false;
     submitted_layer = "none";
     has_located_views = false;
@@ -2878,12 +3109,17 @@ void* xr_main_thread(void*) {
       int cur_idx = -1;
       uint32_t cur_seq = 0;
       uint64_t cur_frames = 0;
+      int ack_fd = -1;
+      uint32_t ack_seq = 0;
+      bool has_ack = false;
       {
         std::lock_guard<std::mutex> lk(g_disp.mu);
-        cur_idx = g_disp.latest_idx;
-        cur_seq = g_disp.latest_seq;
+        promote_ready_frame_locked(ack_fd, ack_seq, has_ack);
+        cur_idx = g_disp.ready_idx;
+        cur_seq = g_disp.ready_seq;
         cur_frames = g_disp.frame_count;
       }
+      if (has_ack) send_released_ack(ack_fd, ack_seq);
       uint64_t cur_splash_ver = 0;
       {
         std::lock_guard<std::mutex> lk(g_splash.mu);
@@ -2908,8 +3144,12 @@ void* xr_main_thread(void*) {
           need_quad_render = (cur_splash_ver != last_quad_splash_ver);
         } else {
           need_quad_render =
-              (cur_idx != last_quad_disp_idx) || (cur_idx >= 0 && cur_seq != last_quad_seq);
+              cur_idx >= 0 && ((cur_idx != last_quad_disp_idx) || (cur_seq != last_quad_seq));
         }
+      }
+      // Never wipe a live active frame to black if the guest hasn't delivered a ready frame yet.
+      if (need_quad_render && quad_initialized && !showing_splash && !last_quad_was_splash && cur_idx < 0) {
+        need_quad_render = false;
       }
 
       XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
@@ -2917,15 +3157,6 @@ void* xr_main_thread(void*) {
       wi.timeout = XR_INFINITE_DURATION;
       XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
 
-      // Reuse the last released image instead of blocking xrEndFrame on
-      // unfinished guest work. The compositor still updates head rotation.
-      if (need_quad_render && quad_initialized && !showing_splash && !last_quad_was_splash) {
-        std::lock_guard<std::mutex> lk(g_disp.mu);
-        if (g_disp.latest_acquire_fence >= 0) {
-          pollfd fp{g_disp.latest_acquire_fence, POLLIN, 0};
-          need_quad_render = poll(&fp, 1, 0) == 1 && (fp.revents & POLLIN);
-        }
-      }
       if (need_quad_render) {
         uint32_t idx = 0;
         if (XR_SUCCEEDED(xrAcquireSwapchainImage(quad_swapchain, &ai, &idx))) {
@@ -2940,6 +3171,8 @@ void* xr_main_thread(void*) {
           }
           xrReleaseSwapchainImage(quad_swapchain, &ri);
         }
+      } else {
+        flush_retired_vk();
       }
 
       if (quad_initialized) {
@@ -3176,53 +3409,75 @@ void* xr_main_thread(void*) {
           exit_dwell.update(false, now_pill_ms, 2000);
         }
         if (dot_swapchain != XR_NULL_HANDLE && dot_ready && !controls.quad_pose.grabbing &&
-            controls.snapshot.visual == idroid_vr::SplashVisual::Active &&
-            controls.x >= 0 && controls.y >= 0 &&
-            controls.x < static_cast<int>(kQuadWidth) && controls.y < static_cast<int>(kQuadHeight)) {
-          float wx = 0.0f, wy = 0.0f, wz = idroid_vr::kDotPlaneZ;
-          XrQuaternionf dot_ori = q_ori;
-          if (use_proj_now && controls.last_head_valid) {
-            const float du = (static_cast<float>(controls.x) + 0.5f) / static_cast<float>(kQuadWidth);
-            const float dv = (static_cast<float>(controls.y) + 0.5f) / static_cast<float>(kQuadHeight);
-            const auto& hp = controls.last_head_pose.position;
-            const auto hq = controls.camera_orientation();
-            idroid_vr::unproject_uv_to_view_dot(du, dv, hp.x, hp.y, hp.z, hq.x, hq.y, hq.z, hq.w,
-                                                idroid_vr::kSpatialDotDistance,
-                                                idroid_vr::kVisionOsTanH, idroid_vr::kVisionOsTanV,
-                                                wx, wy, wz);
-            dot_ori = hq;
-          } else if (controls.use_cylinder) {
-            float dot_yaw = controls.quad_pose.yaw;
-            controls.quad_pose.pixel_to_cylinder_dot_world(controls.x, controls.y, kQuadWidth,
-                                                           kQuadHeight, wx, wy, wz, dot_yaw);
-            dot_ori = {0.0f, std::sin(dot_yaw * 0.5f), 0.0f, std::cos(dot_yaw * 0.5f)};
-          } else {
-            controls.quad_pose.pixel_to_dot_world(controls.x, controls.y, kQuadWidth, kQuadHeight,
+            controls.snapshot.visual == idroid_vr::SplashVisual::Active) {
+          auto emit_cursor = [&](XrCompositionLayerQuad& ql, int cx, int cy, bool pressed,
+                                 bool is_direct, float prox, bool is_handle, int src) {
+            if (cx < 0 || cy < 0 || cx >= static_cast<int>(kQuadWidth) || cy >= static_cast<int>(kQuadHeight)) {
+              return;
+            }
+            float wx = 0.0f, wy = 0.0f, wz = idroid_vr::kDotPlaneZ;
+            XrQuaternionf dot_ori = q_ori;
+            if (use_proj_now && controls.last_head_valid) {
+              const float du = (static_cast<float>(cx) + 0.5f) / static_cast<float>(kQuadWidth);
+              const float dv = (static_cast<float>(cy) + 0.5f) / static_cast<float>(kQuadHeight);
+              const auto& hp = controls.last_head_pose.position;
+              const auto hq = controls.camera_orientation();
+              idroid_vr::unproject_uv_to_view_dot(du, dv, hp.x, hp.y, hp.z, hq.x, hq.y, hq.z, hq.w,
+                                                  idroid_vr::kSpatialDotDistance,
+                                                  idroid_vr::kVisionOsTanH, idroid_vr::kVisionOsTanV,
                                                   wx, wy, wz);
+              dot_ori = hq;
+            } else if (controls.use_cylinder) {
+              float dot_yaw = controls.quad_pose.yaw;
+              controls.quad_pose.pixel_to_cylinder_dot_world(cx, cy, kQuadWidth,
+                                                             kQuadHeight, wx, wy, wz, dot_yaw);
+              dot_ori = {0.0f, std::sin(dot_yaw * 0.5f), 0.0f, std::cos(dot_yaw * 0.5f)};
+            } else {
+              controls.quad_pose.pixel_to_dot_world(cx, cy, kQuadWidth, kQuadHeight, wx, wy, wz);
+            }
+            ql.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+            ql.space = local_space;
+            ql.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            ql.subImage.swapchain = dot_swapchain;
+            if (is_direct) {
+              if (pressed) {
+                ql.subImage.imageRect = {{192, 0}, {idroid_vr::kDotSize, idroid_vr::kDotSize}};
+                const float s = idroid_vr::kDotWorldPressedSize * 1.16f;
+                ql.size = {s, s};
+              } else {
+                ql.subImage.imageRect = {{160, 0}, {idroid_vr::kDotSize, idroid_vr::kDotSize}};
+                // Shrink proximity ring smoothly as fingertip nears the touch plane.
+                const float scale = 1.45f - 0.53f * std::clamp(prox, 0.0f, 1.0f);
+                const float s = idroid_vr::kDotWorldSize * scale;
+                ql.size = {s, s};
+              }
+            } else if (pressed) {
+              ql.subImage.imageRect = {{32, 0}, {idroid_vr::kDotSize, idroid_vr::kDotSize}};
+              const float s = idroid_vr::kDotWorldPressedSize * 1.18f;
+              ql.size = {s, s};
+            } else if (is_handle) {
+              ql.subImage.imageRect = {{64, 0}, {idroid_vr::kDotSize * 2, idroid_vr::kDotSize}};
+              ql.size = {idroid_vr::kDotWorldSize * 2.15f, idroid_vr::kDotWorldSize * 1.08f};
+            } else if (src == 4) {
+              ql.subImage.imageRect = {{128, 0}, {idroid_vr::kDotSize, idroid_vr::kDotSize}};
+              const float s = idroid_vr::kDotWorldSize * 0.72f;
+              ql.size = {s, s};
+            } else {
+              ql.subImage.imageRect = {{0, 0}, {idroid_vr::kDotSize, idroid_vr::kDotSize}};
+              const float s = idroid_vr::kDotWorldSize * 1.25f;
+              ql.size = {s, s};
+            }
+            ql.subImage.imageArrayIndex = 0;
+            ql.pose = {dot_ori, {wx, wy, wz}};
+            layers.push_back(reinterpret_cast<const XrCompositionLayerBaseHeader*>(&ql));
+          };
+          const bool primary_pressed = controls.direct_mode ? controls.pointer_pressed : controls.is_touching();
+          emit_cursor(dot_quad, controls.x, controls.y, primary_pressed, controls.direct_mode,
+                      controls.direct_prox[0], controls.handle_hover, controls.last_input_source);
+          if (controls.direct_mode && controls.x2 >= 0 && controls.y2 >= 0) {
+            emit_cursor(dot_quad2, controls.x2, controls.y2, controls.pointer2_pressed, true,
+                        controls.direct_prox[1], false, 5);
           }
-          dot_quad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
-          dot_quad.space = local_space;
-          dot_quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-          dot_quad.subImage.swapchain = dot_swapchain;
-          if (controls.is_touching()) {
-            dot_quad.subImage.imageRect = {{32, 0}, {idroid_vr::kDotSize, idroid_vr::kDotSize}};
-            const float s = idroid_vr::kDotWorldPressedSize * 1.18f;
-            dot_quad.size = {s, s};
-          } else if (controls.handle_hover) {
-            dot_quad.subImage.imageRect = {{64, 0}, {idroid_vr::kDotSize * 2, idroid_vr::kDotSize}};
-            dot_quad.size = {idroid_vr::kDotWorldSize * 2.15f, idroid_vr::kDotWorldSize * 1.08f};
-          } else if (controls.last_input_source == 4) {
-            dot_quad.subImage.imageRect = {{128, 0}, {idroid_vr::kDotSize, idroid_vr::kDotSize}};
-            const float s = idroid_vr::kDotWorldSize * 0.72f;
-            dot_quad.size = {s, s};
-          } else {
-            dot_quad.subImage.imageRect = {{0, 0}, {idroid_vr::kDotSize, idroid_vr::kDotSize}};
-            const float s = idroid_vr::kDotWorldSize * 1.25f;
-            dot_quad.size = {s, s};
-          }
-          dot_quad.subImage.imageArrayIndex = 0;
-          dot_quad.pose = {dot_ori, {wx, wy, wz}};
-          layers.push_back(reinterpret_cast<const XrCompositionLayerBaseHeader*>(&dot_quad));
         }
       }
       tick++;
@@ -3258,11 +3513,15 @@ void* xr_main_thread(void*) {
     }
   }
 
-  // Cleanup
+  // Cleanup: wait for GPU idle and release all OpenXR + Vulkan handles cleanly so
+  // relaunching VrActivity within the same process never leaks resources or crashes.
+  if (g_vk_device != VK_NULL_HANDLE) vkDeviceWaitIdle(g_vk_device);
+  controls.release_direct_touches();
   {
     std::lock_guard<std::mutex> lk(g_disp.mu);
     for (int i = 0; i < kMaxBuffers; ++i) destroy_imported_vk(g_disp.buffers[i]);
   }
+  flush_retired_vk();
   auto_probe.release_buffer();
   controls.handle_pixels.reset();
   controls.splash_staging.reset();
@@ -3275,10 +3534,42 @@ void* xr_main_thread(void*) {
   if (dot_swapchain != XR_NULL_HANDLE) xrDestroySwapchain(dot_swapchain);
   if (splash_swapchain != XR_NULL_HANDLE) xrDestroySwapchain(splash_swapchain);
   xrDestroySwapchain(quad_swapchain);
+  if (pt_layer != XR_NULL_HANDLE) {
+    PFN_xrDestroyPassthroughLayerFB pfn_destroy_pt_layer = nullptr;
+    xrGetInstanceProcAddr(instance, "xrDestroyPassthroughLayerFB",
+                          reinterpret_cast<PFN_xrVoidFunction*>(&pfn_destroy_pt_layer));
+    if (pfn_destroy_pt_layer) pfn_destroy_pt_layer(pt_layer);
+  }
+  if (passthrough != XR_NULL_HANDLE) {
+    PFN_xrDestroyPassthroughFB pfn_destroy_pt = nullptr;
+    xrGetInstanceProcAddr(instance, "xrDestroyPassthroughFB",
+                          reinterpret_cast<PFN_xrVoidFunction*>(&pfn_destroy_pt));
+    if (pfn_destroy_pt) pfn_destroy_pt(passthrough);
+  }
   if (view_space != XR_NULL_HANDLE) xrDestroySpace(view_space);
   xrDestroySpace(local_space);
   xrDestroySession(session);
   xrDestroyInstance(instance);
+  if (g_vk_device != VK_NULL_HANDLE) {
+    if (g_vk_fence != VK_NULL_HANDLE) {
+      vkDestroyFence(g_vk_device, g_vk_fence, nullptr);
+      g_vk_fence = VK_NULL_HANDLE;
+    }
+    if (g_vk_cmd_pool != VK_NULL_HANDLE) {
+      vkDestroyCommandPool(g_vk_device, g_vk_cmd_pool, nullptr);
+      g_vk_cmd_pool = VK_NULL_HANDLE;
+      g_vk_cmd = VK_NULL_HANDLE;
+    }
+    vkDestroyDevice(g_vk_device, nullptr);
+    g_vk_device = VK_NULL_HANDLE;
+    g_vk_queue = VK_NULL_HANDLE;
+    g_pfn_get_ahb_props = nullptr;
+  }
+  if (g_vk_instance != VK_NULL_HANDLE) {
+    vkDestroyInstance(g_vk_instance, nullptr);
+    g_vk_instance = VK_NULL_HANDLE;
+    g_vk_phys = VK_NULL_HANDLE;
+  }
   g_vm->DetachCurrentThread();
   LOGI("OpenXR main thread exited cleanly");
   return nullptr;

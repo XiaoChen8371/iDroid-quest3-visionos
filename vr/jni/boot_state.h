@@ -39,6 +39,14 @@ constexpr float kSplashFrontOffset = 0.004f;
 constexpr float kBackdropBackOffset = -0.010f;
 constexpr float kDotWorldSize = 0.032f;
 constexpr float kDotWorldPressedSize = 0.024f;
+constexpr float kDirectTouchPlaneZ = 0.48f;
+constexpr float kDirectHoverMaxDist = 0.14f;
+constexpr float kDirectPressDist = 0.012f;
+constexpr float kDirectReleaseDist = 0.026f;
+constexpr float kDirectMaxDepth = -0.10f;
+constexpr float kDirectMinFingerLen = 0.040f;
+constexpr int64_t kDirectArmHoverMs = 20;
+constexpr int64_t kDirectLossGraceMs = 60;
 constexpr float kTapDeadzonePx = 12.0f;
 constexpr float kMinMoveDeltaPx = 1.5f;
 constexpr int kBackdropSize = 64;
@@ -684,6 +692,7 @@ enum class TouchAction : int {
   Down = 1,  // IDTC phase 0
   Move = 2,  // IDTC phase 1
   Up = 3,    // IDTC phase 2
+  Cancel = 4,  // IDTC phase 3
 };
 
 struct TouchEvent {
@@ -691,6 +700,7 @@ struct TouchEvent {
   float u = 0.0f;
   float v = 0.0f;
   bool was_drag = false;
+  uint32_t finger = 0;
 };
 
 // Velocity-adaptive cursor smoother: strongly filters VR wrist/hand tremor when hovering
@@ -812,6 +822,171 @@ struct TouchGestureTracker {
   TouchEvent release_if_down(uint32_t quad_w, uint32_t quad_h) {
     if (!is_down) return {};
     return update(false, false, smooth_x, smooth_y, quad_w, quad_h);
+  }
+};
+
+// Probes an index fingertip in world space against a flat floating quad surface.
+// out_dist is signed distance in meters in front of the panel (>0 in front, <=0 touching/behind).
+inline bool probe_direct_touch_quad(float tx, float ty, float tz,
+                                    const SpatialQuadPose& quad,
+                                    float& out_u, float& out_v, float& out_dist) {
+  if (!std::isfinite(tx) || !std::isfinite(ty) || !std::isfinite(tz)) return false;
+  const float ox = tx - quad.cx;
+  const float oy = ty - quad.cy;
+  const float oz = tz - quad.cz;
+  const float c = std::cos(quad.yaw);
+  const float s = std::sin(quad.yaw);
+  const float lx = ox * c - oz * s;
+  const float ly = oy;
+  const float lz = ox * s + oz * c;
+  out_u = 0.5f + lx / quad.width;
+  out_v = 0.5f - ly / quad.height;
+  out_dist = lz;
+  return out_u >= 0.0f && out_u < 1.0f && out_v >= 0.0f && out_v < 1.0f;
+}
+
+// Probes an index fingertip in world space against a concave curved cylinder surface.
+// out_dist is signed radial distance in front of the cylinder (>0 closer to user, <=0 pressed in).
+inline bool probe_direct_touch_cylinder(float tx, float ty, float tz,
+                                        const SpatialQuadPose& quad, float aspect,
+                                        float& out_u, float& out_v, float& out_dist) {
+  if (!std::isfinite(tx) || !std::isfinite(ty) || !std::isfinite(tz)) return false;
+  float ax = 0.0f, ay = 0.0f, az = 0.0f;
+  quad.cylinder_axis_world(ax, ay, az);
+  const float ox = tx - ax;
+  const float oy = ty - ay;
+  const float oz = tz - az;
+  const float c = std::cos(quad.yaw);
+  const float s = std::sin(quad.yaw);
+  const float lx = ox * c - oz * s;
+  const float ly = oy;
+  const float lz = ox * s + oz * c;
+  const float radial = std::hypot(lx, lz);
+  if (radial < 0.20f) return false;
+  const float angle = std::atan2(lx, -lz);
+  const float theta = quad.cylinder_angle();
+  const float cyl_h = quad.cylinder_height(aspect);
+  out_u = 0.5f + angle / theta;
+  out_v = 0.5f - ly / cyl_h;
+  out_dist = quad.cylinder_radius() - radial;
+  return out_u >= 0.0f && out_u < 1.0f && out_v >= 0.0f && out_v < 1.0f;
+}
+
+// Probes an extended index fingertip in world space against a virtual near-field touch plane
+// at arm's reach (plane_dist meters in front of head along camera -Z) for 6DoF projection mode.
+// Requires the index finger (MCP -> tip) to be extended forward so relaxed hands never poke.
+inline bool probe_direct_touch_6dof(float tx, float ty, float tz,
+                                    float mx, float my, float mz,
+                                    float hx, float hy, float hz,
+                                    float cam_qx, float cam_qy, float cam_qz, float cam_qw,
+                                    float tan_h, float tan_v, float plane_dist,
+                                    float& out_u, float& out_v, float& out_dist) {
+  if (!std::isfinite(tx) || !std::isfinite(ty) || !std::isfinite(tz) ||
+      !std::isfinite(mx) || !std::isfinite(my) || !std::isfinite(mz) ||
+      tan_h <= 1e-4f || tan_v <= 1e-4f || plane_dist <= 0.15f) {
+    return false;
+  }
+  float tcx = 0.0f, tcy = 0.0f, tcz = 0.0f;
+  float mcx = 0.0f, mcy = 0.0f, mcz = 0.0f;
+  quat_rotate_vec_inv(cam_qx, cam_qy, cam_qz, cam_qw, tx - hx, ty - hy, tz - hz, tcx, tcy, tcz);
+  quat_rotate_vec_inv(cam_qx, cam_qy, cam_qz, cam_qw, mx - hx, my - hy, mz - hz, mcx, mcy, mcz);
+  const float fx = tcx - mcx;
+  const float fy = tcy - mcy;
+  const float fz = tcz - mcz;
+  const float flen = std::sqrt(fx * fx + fy * fy + fz * fz);
+  // Require a reasonably extended index finger pointing generally away from the user.
+  if (flen < kDirectMinFingerLen || fz > -0.015f) return false;
+  if (tcz >= -0.18f) return false;
+  const float depth = -tcz;
+  out_u = 0.5f + (tcx / depth) / (2.0f * tan_h);
+  out_v = 0.5f - (tcy / depth) / (2.0f * tan_v);
+  out_dist = tcz + plane_dist;  // >0 closer to head than plane, <=0 poked past plane
+  return out_u >= 0.0f && out_u < 1.0f && out_v >= 0.0f && out_v < 1.0f;
+}
+
+// Per-hand near-field direct finger touch state machine (virtual keyboard typing & direct UI taps).
+// Approaches must spend >= kDirectArmHoverMs in the front hover zone before pressing so tracking
+// pop-in behind the plane never fires phantom touches. Hysteresis prevents release bounce.
+struct DirectPokeTracker {
+  uint32_t finger_id = 0;
+  bool active = false;
+  bool armed = false;
+  bool pressed = false;
+  int64_t hover_since_ms = -1;
+  int64_t last_valid_ms = -1;
+  float px = 0.0f;
+  float py = 0.0f;
+  float dist = kDirectHoverMaxDist;
+  float proximity = 0.0f;  // 0 = far edge of hover zone, 1 = touching plane
+  CursorSmoother smoother;
+  TouchGestureTracker gesture;
+
+  void reset_state() {
+    active = false;
+    armed = false;
+    pressed = false;
+    hover_since_ms = -1;
+    last_valid_ms = -1;
+    dist = kDirectHoverMaxDist;
+    proximity = 0.0f;
+    smoother.reset();
+  }
+
+  TouchEvent release(uint32_t quad_w, uint32_t quad_h) {
+    TouchEvent ev = gesture.release_if_down(quad_w, quad_h);
+    ev.finger = finger_id;
+    reset_state();
+    return ev;
+  }
+
+  TouchEvent update(bool valid_probe, bool pinching, float u, float v, float signed_dist,
+                    uint32_t quad_w, uint32_t quad_h, int64_t now_ms) {
+    TouchEvent ev{};
+    ev.finger = finger_id;
+
+    // Never hijack an intentional far-field thumb-index pinch when not already direct-pressing.
+    if (pinching && !pressed) {
+      return release(quad_w, quad_h);
+    }
+
+    const bool in_zone = valid_probe && std::isfinite(signed_dist) &&
+                         std::isfinite(u) && std::isfinite(v) &&
+                         signed_dist <= kDirectHoverMaxDist && signed_dist >= kDirectMaxDepth;
+    if (!in_zone) {
+      if (pressed && !pinching && last_valid_ms >= 0 && (now_ms - last_valid_ms) <= kDirectLossGraceMs) {
+        return ev;
+      }
+      return release(quad_w, quad_h);
+    }
+
+    last_valid_ms = now_ms;
+    active = true;
+    dist = signed_dist;
+    const float span = std::max(1e-4f, kDirectHoverMaxDist - kDirectPressDist);
+    proximity = std::clamp((kDirectHoverMaxDist - signed_dist) / span, 0.0f, 1.0f);
+
+    const float raw_x = std::clamp(u, 0.0f, 1.0f) * static_cast<float>(quad_w > 0 ? quad_w - 1 : 0);
+    const float raw_y = std::clamp(v, 0.0f, 1.0f) * static_cast<float>(quad_h > 0 ? quad_h - 1 : 0);
+    smoother.update(raw_x, raw_y, px, py);
+
+    if (!pressed) {
+      if (signed_dist > kDirectPressDist) {
+        if (hover_since_ms < 0) hover_since_ms = now_ms;
+        if ((now_ms - hover_since_ms) >= kDirectArmHoverMs) armed = true;
+      } else if (armed) {
+        pressed = true;
+      }
+    } else {
+      if (signed_dist >= kDirectReleaseDist) {
+        pressed = false;
+        armed = true;
+        hover_since_ms = now_ms;
+      }
+    }
+
+    ev = gesture.update(pressed, true, px, py, quad_w, quad_h, 0.85f);
+    ev.finger = finger_id;
+    return ev;
   }
 };
 

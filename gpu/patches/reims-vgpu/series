@@ -62,3 +62,4 @@ bundle-retain-command-buffer-handlers-via-_Block_cop.patch
 Android-give-the-Vulkan-platform-a-pipeline-answers-.patch
 bundle-accept-dispatchThreadsPerTile-inRegion-withRe.patch
 bundle-reflect-opaque-constant-pointer-members.patch
+Remap-unpinned-guest-GPU-addresses-and-sync-copied-heaps.patch

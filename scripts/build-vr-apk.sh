@@ -47,12 +47,15 @@ CXX="$TOOLCHAIN/aarch64-linux-android29-clang++"
 "$CC" -O2 -Wall -Wextra -fPIE -pie -o "$O/lib/arm64-v8a/libidroidrelay.so" tools/display-relay.c
 cp "$OPENXR_SDK/lib/arm64-v8a/libopenxr_loader.so" "$O/lib/arm64-v8a/"
 
-# Optional standalone on-headset packaging: bundle ikernel, gpu-host, libreims_vgpu,
-# reims-vgpu-compile, and Turnip + hook .so libraries into lib/arm64-v8a/ so Quest 3
-# can boot visionOS natively with zero PC connection after one-time firmware staging.
+# Optional standalone on-headset packaging: bundle ikernel, fwprep, gpu-host, libreims_vgpu,
+# reims-vgpu-compile, Turnip + hook .so libraries, and guest reims-graphics.bundle into the APK
+# so Quest 3 can download/prepare and boot visionOS natively with zero PC connection.
 STRIP="$TOOLCHAIN/llvm-strip"
 if [ -f build/android/ikernel ]; then
   cp build/android/ikernel "$O/lib/arm64-v8a/libikernel.so"
+fi
+if [ -f build/android/fwprep ]; then
+  cp build/android/fwprep "$O/lib/arm64-v8a/libfwprep.so"
 fi
 if [ -n "${STANDALONE_GPU_HOST:-}" ] && [ -f "$STANDALONE_GPU_HOST" ]; then
   "$STRIP" -o "$O/lib/arm64-v8a/libgpuhost.so" "$STANDALONE_GPU_HOST"
@@ -70,6 +73,19 @@ if [ -n "${STANDALONE_TURNIP_DIR:-}" ] && [ -d "$STANDALONE_TURNIP_DIR" ]; then
 fi
 
 (cd "$O" && zip -q -r base.apk lib/arm64-v8a)
+
+if [ -n "${STANDALONE_GPU_BUNDLE:-}" ]; then
+  mkdir -p "$O/assets/gpu/reims-graphics.bundle"
+  if [ -d "$STANDALONE_GPU_BUNDLE" ]; then
+    cp -R "$STANDALONE_GPU_BUNDLE"/. "$O/assets/gpu/reims-graphics.bundle/"
+  elif [ -f "$STANDALONE_GPU_BUNDLE" ]; then
+    cp "$STANDALONE_GPU_BUNDLE" "$O/assets/gpu/reims-graphics.bundle/reims-graphics"
+    if [ -n "${STANDALONE_GPU_BUNDLE_PLIST:-}" ] && [ -f "$STANDALONE_GPU_BUNDLE_PLIST" ]; then
+      sed -e 's/MacOSX/iPhoneOS/' "$STANDALONE_GPU_BUNDLE_PLIST" > "$O/assets/gpu/reims-graphics.bundle/Info.plist"
+    fi
+  fi
+  (cd "$O" && zip -q -r base.apk assets/gpu/reims-graphics.bundle)
+fi
 
 KS="build/debug.keystore"
 if [ ! -f "$KS" ]; then

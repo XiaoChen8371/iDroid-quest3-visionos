@@ -3,6 +3,7 @@
 package dev.visiondroid.vr;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.util.Log;
@@ -16,6 +17,7 @@ import android.util.Log;
  */
 public final class VrActivity extends Activity {
     private static final String TAG = "VisionDroidVR";
+    static final String EXTRA_FORCE_DISPLAY_LINK = "force_display_link";
 
     static {
         System.loadLibrary("openxr_loader");
@@ -39,11 +41,20 @@ public final class VrActivity extends Activity {
 
         standaloneHost = new VrStandaloneHost(this);
         boolean pcManaged = VrStandaloneHost.isPcManagedLaunch(this, getIntent());
-        if (!pcManaged && standaloneHost.isStandaloneReady()) {
+        boolean forceDisplayLink = getIntent() != null
+                && getIntent().getBooleanExtra(EXTRA_FORCE_DISPLAY_LINK, false);
+        if (!pcManaged && !forceDisplayLink && !standaloneHost.isStandaloneReady()) {
+            Log.i(TAG, "Standalone visionOS rootfs not installed yet; opening on-headset SetupActivity");
+            startActivity(new Intent(this, SetupActivity.class));
+            finish();
+            return;
+        }
+        if (!pcManaged && !forceDisplayLink && standaloneHost.isStandaloneReady()) {
             Log.i(TAG, "Launching visionOS in standalone on-headset mode");
             standaloneHost.start();
         } else {
             Log.i(TAG, "Display-link mode (pcManaged=" + pcManaged
+                    + ", forceDisplayLink=" + forceDisplayLink
                     + ", standaloneReady=" + standaloneHost.isStandaloneReady() + ")");
         }
 
@@ -124,8 +135,8 @@ public final class VrActivity extends Activity {
                 Thread.currentThread().interrupt();
             }
             splashThread = null;
+            nativeStop();
         }
-        nativeStop();
         super.onDestroy();
     }
 }

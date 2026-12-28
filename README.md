@@ -1,257 +1,168 @@
-<p align="center">
-  <img src="assets/idroid-logo.svg" alt="iDroid" width="96" height="96">
-</p>
+# iDroid Quest 3 visionOS
 
-<h1 align="center">iDroid</h1>
+在 **Meta Quest 3**（Horizon OS）上原生运行未修改的 **visionOS** 系统——基于 [tiann/iDroid](https://github.com/tiann/iDroid)（`v0.11.0`）移植的独立 OpenXR + Vulkan 头显宿主与空间手势交互项目。
 
-<p align="center">
-  Run unmodified iOS natively on Android, inside an ordinary app.<br>
-  No flashing. No root. No CPU emulation.
-</p>
+无需刷机，无需 Root，无需 CPU 仿真。
 
-<p align="center">
-  <a href="https://idroid.run/">Website</a> ·
-  <a href="https://github.com/tiann/iDroid/releases/latest">Download APK</a> ·
-  <a href="https://youtube.com/shorts/Af5EwiU-crM">Demo Video</a> ·
-  <a href="KNOWN-ISSUES.md">Known Issues</a> ·
-  <a href="https://github.com/tiann/iDroid/discussions">Discussions</a>
-</p>
+- **最新版本下载**：[GitHub Releases](https://github.com/XiaoChen8371/iDroid-quest3-visionos/releases)
+- **手势与诊断文档**：[vr/tools/hand-input.md](vr/tools/hand-input.md)
+- **上游项目**：[tiann/iDroid](https://github.com/tiann/iDroid)
+
+> **重要声明**：本项目为实验性早期预览版本，**不包含任何 Apple 软件或固件**。用户需自行合法获取并部署 visionOS 固件至头显；Apple、visionOS、Meta、Quest 等商标归各自权利人所有。
 
 ---
 
-iDroid runs an unmodified iOS system on Android — up to the Home Screen and apps — natively
-on your phone's arm64 CPU, inside an ordinary app, without root or flashing. There is no CPU
-emulation and no hypervisor: a small program, `ikernel`, stands in for Apple's XNU kernel.
+## 项目特性
 
-> **Work in progress.** Expect rough edges and missing features. iDroid contains no Apple
-> software: the app downloads the firmware directly from Apple's servers onto your device.
+- **Quest 3 独立运行（Standalone）**：将 `ikernel`、`gpu-host`、`reims-vgpu`、`reims-vgpu-compile`、Turnip Freedreno Vulkan 驱动及 OpenXR Loader 打包进独立 VR APK（`dev.visiondroid.vr`）。固件完成一次部署后，可直接在头显内脱离电脑启动。
+- **OpenXR + Vulkan 彩色透视合成**：原生运行于 Horizon OS VR 模式，支持彩色透视（`XR_FB_passthrough`）、启动画面与进度动画，并通过 `@idroid-display` 零拷贝接收 `AHardwareBuffer` 画面直接导入 Vulkan 渲染。
+- **裸手空间交互 + Touch 手柄双模**：
+  - 支持 OpenXR 光学手势追踪（`XR_FB_hand_tracking_aim` / `XR_EXT_hand_interaction`），与手柄绑定完全解耦；
+  - 射线定位 + 捏合点击，捏合拖动时由手掌位移驱动平滑拖拽与滚动；
+  - 支持窗口把手悬停吸附与松手防回弹（handle snap / release settling）；
+  - **防重复点击保护**：追踪丢失后重新识别，若手指仍处于捏合状态不会误触发重复点击（需先张开手 ≥ 25 ms 再捏合）；
+  - **双手防误触保护**：单手拖动期间，另一只已捏合的手不会意外抢夺拖动目标；
+  - **抬头注视快捷菜单**：无需手柄或触发系统菜单即可安全重新居中、返回主屏或退出应用。
+- **头显端系统桥接**：内置 `VrHostLinks`（Wi-Fi 信息/扫描、DNS、电池电量）与 `VrAudioLink`（低延迟扬声器音频），同 UID 通信，无需常驻 ADB。
+- **visionOS 虚拟硬件与 Turnip GPU 适配**：
+  - 内核新增头姿共享页（`kXrPosePage`）、visionOS 关键守护进程保护（`wakeboardd`、`polarisd`、`SurfBoard`、`userexperiencemanagerd`、`RealityLauncher`）与校验式 `--poke`；
+  - `fwprep` 适配虚拟硬件启动服务、合并深度/模板纹理格式（`MTLPixelFormatDepth32Float_Stencil8`）以及 RealitySimulation / SurfBoard 默认配置；
+  - 针对 Quest 3 Turnip 新增 `metal2vulkan` 与 `reims-vgpu` 补丁（分层颜色附件读取、tile dispatch、常量指针反射及未固定 Guest GPU 地址重映射）。
 
-## Demo
+---
 
-<p align="center">
-  <a href="https://youtube.com/shorts/Af5EwiU-crM">
-    <img src="https://img.youtube.com/vi/Af5EwiU-crM/maxresdefault.jpg" alt="iOS 27.2 running on Android in an ordinary app" width="600">
-  </a>
-</p>
+## 操作方式
 
-<p align="center">
-  <a href="https://youtube.com/shorts/Af5EwiU-crM">Watch on YouTube Shorts: iOS 27.2 running on Android in an ordinary app</a>
-  · Interactive preview at <a href="https://idroid.run/">idroid.run</a>
-</p>
+### 1. 裸手追踪（推荐）
 
-## What it can do
-
-- **Ordinary app, no flashing or root.** Your Android system and data stay untouched.
-  Switching away keeps iOS running in the background; force-stopping or uninstalling the app
-  shuts it down cleanly.
-- **Native speed.** iOS code runs directly on your phone's CPU with no instruction
-  translation. After initial setup, iOS boots to the Home Screen in under a minute.
-- **Hardware-accelerated graphics (up to 120 FPS).** Metal runs on your phone's GPU via
-  Vulkan at up to your screen's refresh rate. Devices without a supported GPU are not
-  supported; CPU rendering can be chosen there, and is slow.
-- **Full-screen touch, gestures, keys, and sound.** Displays edge-to-edge around camera
-  cutouts, supports iOS edge swipes (Home, Control Center) and Android volume keys, and
-  plays iOS audio through your speaker.
-- **Internet access.** iOS apps share your Android device's outbound network connection,
-  while internal listening services stay confined to loopback.
-- **Install `.ipa` apps.** Share an `.ipa` file to iDroid or open it with *"Install in
-  iOS"* to install unencrypted builds onto the Home Screen. (App Store downloads are
-  encrypted and will not run.) The same installer accepts IPA-format `.tipa` files.
-  For downloads inside iOS, install **iDroid Assistant** in Android settings
-  within iDroid, then share a file from Files to iDroid and confirm in iOS.
-  This does not provide TrollStore privileges.
-- **Browse an Android folder in Files (experimental).** Choose *Shared Android folder*
-  in iDroid settings and grant read access to one folder. In the iOS assistant, tap
-  *Connect or refresh Android folder*, then enable *iDroid* in *Files → Browse → … → Edit*.
-  Update the assistant in iDroid settings after upgrading the bundled provider.
-  Refresh from the assistant after changes. Stopping sharing blocks new reads but
-  does not erase copies already downloaded to iOS.
-
-## How it works
-
-Android phones and iPhones share the arm64 architecture, so iDroid replaces only the kernel:
-
-- **`ikernel` plays XNU.** Every system call iOS makes is intercepted via `seccomp` and
-  answered by `ikernel` (BSD calls, Mach IPC, IOKit, and more).
-- **Real processes.** Each iOS process runs as a Linux process inside the app's sandbox,
-  sharing kernel state through shared memory.
-- **Metal on your GPU.** On supported GPUs, Metal is translated to Vulkan through
-  [reims-vgpu](https://github.com/steelbrain/reims-vgpu) and `metal2vulkan`, with CPU
-  rendering as fallback.
-- **Hardware described, not emulated.** The display, touch, volume keys, speaker, and motion
-  sensors (accelerometer, gyroscope, magnetometer, with device motion and which way up the
-  phone is held, so the screen turns with it), and the ambient light sensor (for True Tone)
-  are exposed directly to iOS as its own devices.
-
-For technical details, see [docs/architecture.md](docs/architecture.md) and
-[gpu/README.md](gpu/README.md).
-
-## Requirements
-
-The in-app setup guide checks your device automatically. See
-[KNOWN-ISSUES.md](KNOWN-ISSUES.md) for current device and GPU compatibility.
-
-| Requirement | Details |
+| 操作 | 动作 |
 | --- | --- |
-| **Processor** | arm64 with LSE atomics |
-| **Kernel** | Linux 4.19+ without pointer authentication. With it, Linux 5.13+ or a kernel with PAC key control backported (e.g. Android 5.10 GKI). |
-| **Memory** | 6 GB RAM for iOS, 8 GB recommended. Support for 4 GB is experimental. Enable memory expansion if available. |
-| **Free storage** | 50 GB free (less when using a local IPSW file) |
-| **GPU** | Android 11 or later and a supported GPU ([KNOWN-ISSUES.md](KNOWN-ISSUES.md#gpu)). Other devices are not supported: iOS starts there only once you choose CPU rendering, which is slow. |
-| **Firmware** | iOS 27.2.1 for iPhone 14, downloaded from Apple's servers during setup (Apple's software, under Apple's license; complying with that license is up to you) |
+| 移动指针 | 抬手将射线指向画面目标 |
+| 点击 | 拇指与食指轻捏并松开 |
+| 拖动 / 滚动 | 捏住后移动手掌（间接空间操作） |
+| 避免误触 | 追踪丢失重新识别或换手操作时，先自然张开手再捏合 |
 
-## Getting started
+### 2. Meta Touch 手柄（左/右手通用）
 
-1. Download the latest `iDroid-*.apk` from
-   [Releases](https://github.com/tiann/iDroid/releases/latest), install it, and open it.
-   Untested builds of the latest code, made at every change, are the
-   [beta](https://github.com/tiann/iDroid/releases/tag/beta) pre-release; turn on
-   **Settings → About and updates → Beta builds** to be offered them in the app.
-2. Follow the first-run setup guide:
-   - **Check device:** checks processor, kernel, memory, storage, and GPU.
-   - **Allow processes:** lifts Android's child-process ("phantom process") limit
-     (Developer options on Android 13+, ADB on Android 12) and allows background running.
-   - **Get firmware:** downloads the required firmware (~11 GB, resumable) from Apple's
-     servers, or lets you pick a local IPSW file already on your phone.
-   - **Prepare:** unpacks and prepares the firmware on the phone (about two minutes).
-3. **Boot iOS.** The first boot takes a few minutes at the Apple logo, like setting up a
-   newly restored iPhone. Later boots take under a minute and go straight to the Home Screen
-   (there is no lock screen, and the side button does not lock).
+| 操作 | 按键 |
+| --- | --- |
+| 瞄准与点击/拖动 | 射线 + 扳机键（Trigger） |
+| 滑动翻页 / 列表滚动 | 摇杆（Thumbstick） |
+| 重新居中（Recenter） | `A` 或 `X` |
+| 返回 visionOS 主屏（Home） | `B` 或 `Y` |
+| 安全退出应用 | 同时长按 `A + B` 或 `X + Y` 约 2 秒 |
 
-### External keyboards
+### 3. 抬头注视菜单 & 电脑端强制退出
 
-Connect a physical keyboard to Android before boot or while iOS is running. The phone
-accepts up to eight keyboards independently, including standalone keypads that
-Android identifies by their ten numeric keypad keys. To select a layout in iOS, open
-**Settings → General → Keyboard → Hardware Keyboard**. Android forwards key presses.
-iOS handles input methods and key repeat. Leaving the panel releases held keys.
-Unplugging the last keyboard removes it from iOS and restores software input.
-Android can reserve system shortcuts and some keyboards handle Fn internally. Lock lights
-can follow iOS only when Android exposes them as individually controllable lights.
+- **抬头注视菜单**（有效头部追踪下抬头看上方三个悬浮目标，移开视线即取消）：
+  - 左侧目标注视 **1.2 秒**：重新居中（Recenter）
+  - 中间目标注视 **1.2 秒**：返回主屏（Home）
+  - 右侧目标注视 **2.0 秒**：退出应用（Exit）
+- **Windows 一键退出脚本**：若需要从电脑端直接结束 VR 进程（保留应用数据），可运行：
+  ```bat
+  scripts\exit-quest-vr.cmd
+  :: 如连接多台设备，可手动指定序列号：
+  scripts\exit-quest-vr.cmd <device-serial>
+  ```
 
-### External mice
+---
 
-Connect a mouse to Android before or while iOS is running. iOS receives up to eight
-independent mice with relative movement, horizontal and vertical scrolling and up to
-eight buttons when Android delivers the extra buttons as distinct keys. Apps can
-use `GCMouse` directly. iDroid does not draw a cursor or turn clicks into touches.
-If a typing keyboard also advertises a mouse, its pointer appears only after actual
-movement, a mouse button press or scrolling. Typing alone does not capture the pointer.
+## 快速安装与运行
 
-For the iPhone system pointer, enable **Settings → Accessibility → Touch → AssistiveTouch**
-in iOS. **Pointer Style** controls automatic hiding. **Always Show Menu** controls the
-floating menu button.
+### 1. 安装 APK
 
-### Game controllers
-
-Connect up to four controllers to Android before boot or while iOS is running.
-Each has its own sticks, triggers, buttons, player indicator and vibration output.
-Disconnecting one releases its controls without resetting the others. Games use the
-system Game Controller framework. Controller-specific features depend on what Android
-exposes. Player lights and independent motors require support from the controller and
-Android. Nintendo player assignment stays in iOS because Android's Switch LED driver can
-block input across the entire phone. iDroid never opens a light session on these
-controllers or drives raw brightness LEDs as player indicators. Rumble needs Android
-to expose a controller vibrator. For instance, a Switch-compatible controller can
-provide motion but not vibration on a kernel built without Nintendo force feedback.
-
-A left and right Joy-Con automatically share one slot. Existing pairs stay together.
-Disconnect either half to use the other separately. With several unmatched
-halves, Android device order decides the pairs.
-
-On Android 12 or later, controllers can supply their own accelerometer and gyroscope
-and receive RGB light commands. DualShock 4 and DualSense touchpads need absolute
-Android touchpad events. Elite paddles and M1–M4 need distinct key codes. Buttons
-that firmware maps to the same codes as face buttons remain indistinguishable.
-An unambiguously matched USB controller headset can play the guest's audio. Other
-audio routes stay with Android. There is no controller microphone input, programmable
-DualSense trigger resistance, HD audio haptics or vendor configuration editor.
-
-For local builds, run `scripts/build-gamepad.sh` before `scripts/build-apk.sh` to include
-the feedback plug-in. No USB takeover or root is needed.
-
-### Running in Docker
-
-You can also run iDroid on an `arm64` Linux host (Linux 5.13+) or an Apple Silicon Mac
-(via OrbStack, Docker Desktop, or Colima) with at least 8 GB of RAM available to Docker
-(on macOS, allocate at least 8 GB to the Docker VM) and ~40 GB free disk:
+从 [Releases](https://github.com/XiaoChen8371/iDroid-quest3-visionos/releases) 下载最新的 `quest-live.apk`，通过 ADB 安装到 Quest 3：
 
 ```sh
-docker run --rm -it \
-  --platform linux/arm64 \
-  --security-opt seccomp=unconfined \
-  -p 127.0.0.1:8080:8080 \
-  -v idroid-data:/data \
-  ghcr.io/tiann/idroid:latest
+adb install -r quest-live.apk
 ```
 
-The image contains no Apple firmware: on first start, it downloads the required iOS
-firmware (~11 GB) from Apple's servers into the `idroid-data` volume and prepares the
-rootfs; subsequent runs reuse that volume. Once booted, open http://127.0.0.1:8080 for the
-interactive web viewer. See [Dockerfile](Dockerfile) and
-[docker-compose.yml](docker-compose.yml) to build locally or mount optional guest
-components.
+安装后可在头显「未知来源（Unknown Sources）」中看到应用（包名 `dev.visiondroid.vr`）。
 
-### Troubleshooting & bug reports
+### 2. 部署 visionOS 根文件系统
 
-Read [KNOWN-ISSUES.md](KNOWN-ISSUES.md) before opening an issue. Right after the problem,
-before reopening the app (each boot overwrites the log), long-press iDroid's icon →
-**Settings** → **Feedback and diagnostics** → **Share logs**. Attach the ZIP to a
-[bug report](https://github.com/tiann/iDroid/issues/new/choose).
+独立启动模式会检测应用私有目录下的 `files/visionos/root/sbin/launchd`：
 
-## Documentation
+- 需先使用 `tools/fwprep` 对合法获取的 visionOS IPSW 固件执行解包与预处理，再将预处理后的 rootfs 推送到头显应用的 `files/visionos/root/` 目录；
+- 若尚未部署独立 rootfs，应用会自动回退到外部/PC 显示连接模式（监听 `@idroid-display`）。
 
-Want to build iDroid from source, inspect how it works, or contribute?
+### 3. 查看运行状态与调试
 
-| Document | Contents |
+在头显运行期间，可通过 ADB 查看实时空间追踪与交互状态：
+
+```sh
+adb shell run-as dev.visiondroid.vr cat cache/xr-status.txt
+```
+
+字段含义与排查方式详见 [vr/tools/hand-input.md](vr/tools/hand-input.md)。
+
+---
+
+## 从源码构建与测试
+
+### 环境要求
+
+- Linux / WSL2 构建环境
+- Android SDK（Platform 37 与 Build-Tools）与 Android NDK 29（`29.0.14206865`）
+- OpenXR Android SDK（默认位于 `work/openxr/sdk`，可通过 `OPENXR_SDK` 环境变量指定）
+- 支持 C++20 的主机编译器（用于运行空间交互单测）与 Go（用于构建/测试 `tools/fwprep`）
+
+### 构建 VR APK
+
+```sh
+# 仅构建 OpenXR VR 宿主 APK（输出到 build/vr/visiondroid-vr.apk）
+./scripts/build-vr-apk.sh
+
+# 打包独立运行版（附带 ikernel、gpu-host、reims-vgpu 与 Turnip 驱动）
+STANDALONE_GPU_HOST=/path/to/gpu-host \
+STANDALONE_VGPU_SO=/path/to/libreims_vgpu.so \
+STANDALONE_VGPU_COMPILE=/path/to/reims-vgpu-compile \
+STANDALONE_TURNIP_DIR=/path/to/turnip-libs \
+./scripts/build-vr-apk.sh
+```
+
+如需构建 shell-UID 调试桥接工具：
+
+```sh
+./scripts/build-wifi-bridge.sh
+```
+
+### 运行空间交互单元测试
+
+```sh
+c++ -std=c++20 -Wall -Wextra -Werror vr/tools/test_spatial_input.cpp -o /tmp/test_spatial_input
+/tmp/test_spatial_input
+```
+
+---
+
+## 主要目录说明（Quest 3 相关）
+
+| 路径 | 说明 |
 | --- | --- |
-| [docs/building.md](docs/building.md) | Building from source, deploying from a computer, and host-side firmware setup |
-| [docs/development.md](docs/development.md) | Running tests, `ikernel` options, remote panel/audio tools, and debugging |
-| [docs/architecture.md](docs/architecture.md) | System internals, Android app details, host links, and repository layout |
-| [gpu/README.md](gpu/README.md) | Hardware rendering, GPU build, tests, and frame-rate benchmarks |
-| [docs/gpu/README.md](docs/gpu/README.md) | GPU engineering notes and driver workarounds |
-| [KNOWN-ISSUES.md](KNOWN-ISSUES.md) | Known issues, device requirements, and GPU support status |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Licensing rules, DCO sign-off, and clean-room policy |
+| `vr/jni/xr_host.cpp` | OpenXR 1.1 + Vulkan 渲染、彩色透视、手势/手柄追踪与空间交互状态机 |
+| `vr/jni/boot_state.h`, `handle_target.h` | 启动状态解析、交互辅助与窗口把手检测 |
+| `vr/src/dev/visiondroid/vr/` | `VrActivity`、独立启动管理（`VrStandaloneHost`）、主机桥接（`VrHostLinks` / `VrAudioLink`）与启动画面 |
+| `vr/tools/` | 空间输入文档（`hand-input.md`）、单测（`test_spatial_input.cpp`）、头姿验证脚本（`verify_pose.py`）与 Wi-Fi 桥接（`wifi_bridge.cpp`） |
+| `kernel/` | `ikernel` XNU 兼容层及 Quest 3 头姿共享页 / visionOS 守护进程适配 |
+| `tools/fwprep/` | visionOS 固件解包、虚拟硬件服务与系统偏好配置 |
+| `gpu/patches/` | 面向 Quest 3 Turnip 与 visionOS 渲染的 `metal2vulkan` / `reims-vgpu` 补丁 |
+| `scripts/` | VR APK 打包脚本（`build-vr-apk.sh`）、Wi-Fi 桥接构建（`build-wifi-bridge.sh`）与退出脚本（`exit-quest-vr.cmd`） |
 
-## Legal
+上游架构与通用文档仍保留在 [docs/architecture.md](docs/architecture.md)、[docs/building.md](docs/building.md)、[gpu/README.md](gpu/README.md) 与 [KNOWN-ISSUES.md](KNOWN-ISSUES.md)。
 
-iDroid is an independent project, not affiliated with or endorsed by Apple or Google.
-iOS and iPhone are trademarks of Apple Inc.; Android is a trademark of Google LLC.
+---
 
-This repository contains no firmware and no code of Apple's. `kernel/gen/` holds names of
-system calls and MIG routines taken from the tables in Apple's open-source XNU;
-`gpu/bundle/compat/` declares a few calls and records as those sources give them, and names
-one class of the firmware's IOGPU framework, for the link.
+## 当前限制
 
-The Android robot in the app's icon and boot picture is reproduced or modified from work
-created and shared by Google and used according to terms described in the
-[Creative Commons 3.0 Attribution License](https://creativecommons.org/licenses/by/3.0/).
-The apple is the project's own drawing.
+- 当前交互为**单点间接空间操控**（射线定位 + 捏合后手掌拖动），尚未实现直接手指碰撞虚拟键盘或多窗口独立 3D 深度分层；
+- 暂未内置一键下载/解压 visionOS IPSW 的头显端向导，固件准备仍需借助电脑端 `fwprep` 完成；
+- 图形渲染与系统服务仍处于持续打磨阶段，部分应用和系统特效可能出现卡顿、花屏或闪退。
 
-## License
+---
 
-Copyright (C) 2026 the iDroid authors (each commit's author, in the git history).
+## 致谢与许可
 
-iDroid is free software: you can redistribute it and/or modify it under the terms of the
-GNU General Public License as published by the Free Software Foundation, either version 3
-of the License, or (at your option) any later version ([LICENSE](LICENSE)). It is
-distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the
-implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. Each source file
-names its license on its first line (`SPDX-License-Identifier`).
-
-As section 7(e) of the GPL allows, the license grants no rights under trademark law to the
-name "iDroid" or to the project's picture: a changed version takes a name and an icon of its
-own ([TRADEMARKS.md](TRADEMARKS.md)).
-
-Other people's work in the repository and in the app stays under its own license:
-
-- `gpu/patches/` holds changes to `reims-vgpu` and `metal2vulkan`, which are their authors'
-  under the GNU GPL (version 2 or later) or LGPL (version 3 or later); the patches, and
-  `gpu/bundle/compat/` that the bundle's build uses, carry those licenses
-  (`GPL-2.0-or-later OR LGPL-3.0-or-later`). The app carries the two built from their
-  sources at the commits `gpu/sources.lock` pins, with these patches.
-- `tools/fwprep/aea/` is blacktop's, under the MIT license
-  ([its LICENSE](tools/fwprep/aea/LICENSE)).
-
-Contributions are under the license of the files they change, signed off under the
-Developer Certificate of Origin: [CONTRIBUTING.md](CONTRIBUTING.md).
+- 本项目基于 [tiann/iDroid](https://github.com/tiann/iDroid)（`v0.11.0`）开发，并受益于 [reims-vgpu](https://github.com/steelbrain/reims-vgpu)、`metal2vulkan` 以及 Mesa Turnip 社区的工作。
+- 遵循 **GNU General Public License v3.0 or later**（详见 [LICENSE](LICENSE)）；`gpu/patches/` 与 `tools/fwprep/aea/` 等第三方衍生文件保持各自原有开源许可证。
+- 依据上游 [TRADEMARKS.md](TRADEMARKS.md)，本项目为独立修改版本，与上游 `tiann/iDroid`、Apple Inc. 或 Meta Platforms, Inc. 无官方隶属或背书关系。

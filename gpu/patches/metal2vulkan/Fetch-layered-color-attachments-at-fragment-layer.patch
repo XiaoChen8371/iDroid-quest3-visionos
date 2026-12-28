@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@local.invalid>
+Date: Tue, 22 Dec 2026 23:05:00 +0800
+Subject: [PATCH] Fetch layered color attachments at the fragment layer
+
+A framebuffer fetch from a 2D array must use the current render
+target layer. Use the fragment Layer input where supported, and
+retain the runtime rejection for unsupported multilayer draws.
+
+Upstream-Status: Pending
+Signed-off-by: Codex <codex@local.invalid>
+---
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 5eb6f5f..7cb8454 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -341,6 +341,9 @@ pub(crate) struct Core {
+     /// `core.multi_viewport` enabled on this device: allows up to 16 viewports and scissor
+     /// rectangles instead of 1.
+     pub(crate) multi_viewport: bool,
++    /// `vulkan12.shader_output_layer` or `core.geometry_shader` enabled on this device: allows a
++    /// fragment shader to declare `BuiltIn::Layer` for layered 2D array attachment fetches.
++    pub(crate) fragment_layer: bool,
+     /// Without the loop, every pass renders through a render pass object (`crate::render_pass`):
+     /// the render pass objects the device keeps.
+     pub(crate) render_passes: crate::render_pass::RenderPasses,
+@@ -1305,6 +1308,8 @@ impl Device {
+             raster_order_all: capabilities.raster_order && arm_proprietary,
+             shader_clip_distance: capabilities.features.core.shader_clip_distance == vk::TRUE,
+             multi_viewport: capabilities.features.core.multi_viewport == vk::TRUE,
++            fragment_layer: capabilities.features.vulkan12.shader_output_layer == vk::TRUE
++                || capabilities.features.core.geometry_shader == vk::TRUE,
+             render_passes,
+             pipeline_libraries: capabilities.pipeline_libraries,
+             avoid_optimal_color_afbc: capabilities
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 7f217a2..4bb64b8 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -6013,7 +6013,7 @@ impl RenderCommandEncoder {
+             let shaped = match texture.descriptor().texture_type {
+                 crate::TextureType::Type2D | crate::TextureType::Type2DMultisample => !arrayed,
+                 crate::TextureType::Type2DArray | crate::TextureType::Type2DMultisampleArray => {
+-                    arrayed && a.layers == 1
++                    arrayed && (a.layers == 1 || (texture.looped() && self.core.fragment_layer))
+                 }
+                 _ => false,
+             };
+diff --git a/crates/metal2vulkan/src/lower/fragment/color.rs b/crates/metal2vulkan/src/lower/fragment/color.rs
+index e66d4a4..9ede240 100644
+--- a/crates/metal2vulkan/src/lower/fragment/color.rs
++++ b/crates/metal2vulkan/src/lower/fragment/color.rs
+@@ -229,6 +229,9 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
+         let texels = class.sampled_type;
+         cx.push.insert(PushField::FetchedColor { color, texels });
+         cx.families.fragment.fetch_coord = Some(stage_io::frag_coord(cx));
++        if class.arrayed && cx.families.fragment.fetch_layer.is_none() {
++            cx.families.fragment.fetch_layer = stage_io::fetch_layer(cx);
++        }
+         cx.facts.insert(RuntimeFact::FramebufferFetch { color });
+     }
+     // Read in place where the render pass takes the color as its input attachment: a 2D
+diff --git a/crates/metal2vulkan/src/lower/fragment/fetch.rs b/crates/metal2vulkan/src/lower/fragment/fetch.rs
+index fbf34bf..dfcc6d5 100644
+--- a/crates/metal2vulkan/src/lower/fragment/fetch.rs
++++ b/crates/metal2vulkan/src/lower/fragment/fetch.rs
+@@ -133,7 +133,16 @@ pub(super) fn pixel(
+         return fb.composite_construct(uvec2, &[x, y]);
+     }
+     let uvec3 = fb.module().ty(SType::Vector { elem: u32_, len: 3 })?;
+-    let zero = fb.module().constant(Constant::Null { ty: u32_ })?;
+-    let zero = fb.module().const_value(zero)?;
+-    fb.composite_construct(uvec3, &[x, y, zero])
++    let layer = match cx.plan.families.fragment.fetch_layer {
++        Some(obj) => {
++            let g = stage_io::object_global(cx, obj)?;
++            let p = fb.module().global_value(g)?;
++            fb.load(p, MemAccess::default())?
++        }
++        None => {
++            let zero = fb.module().constant(Constant::Null { ty: u32_ })?;
++            fb.module().const_value(zero)?
++        }
++    };
++    fb.composite_construct(uvec3, &[x, y, layer])
+ }
+diff --git a/crates/metal2vulkan/src/lower/fragment/mod.rs b/crates/metal2vulkan/src/lower/fragment/mod.rs
+index 92f523f..ae1eaea 100644
+--- a/crates/metal2vulkan/src/lower/fragment/mod.rs
++++ b/crates/metal2vulkan/src/lower/fragment/mod.rs
+@@ -206,6 +206,10 @@ pub struct FragmentPlan {
+     /// The stage interface's `FragCoord` object, which gives the pixel a color read through a
+     /// pushed texture fetches (`texture_fetches`).
+     pub fetch_coord: Option<usize>,
++    /// The stage interface's `Layer` object, which gives the render target array layer a color read
++    /// through an arrayed pushed texture fetches (`LoweringInputs::arrayed_fetches`), when the
++    /// profile can declare fragment `Layer`.
++    pub fetch_layer: Option<usize>,
+     /// The stage interface's `SampleId` object, at which a function compiled for a multisampled
+     /// pipeline (`LoweringInputs::multisampled`) reads each color it fetches: Metal runs such a
+     /// function once per covered sample and reads its own sample.
+diff --git a/crates/metal2vulkan/src/lower/stage_io/mod.rs b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+index 484bc8c..3228de5 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/mod.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/mod.rs
+@@ -958,6 +958,21 @@ pub fn sample_id(cx: &mut SelectCx<'_>) -> usize {
+     )
+ }
+ 
++/// Plan the fragment's `Layer` input for a family that fetches a 2D array color attachment
++/// (`fragment::color`): the index of its object without adding `StageBuiltin::Layer` to the stage
++/// interface (which belongs to Metal's `[[render_target_array_index]]` input). Returns `None` when
++/// the profile cannot declare fragment `Layer`, in which case layered rendering is at most 1 layer.
++pub fn fetch_layer(cx: &mut SelectCx<'_>) -> Option<usize> {
++    let cap = plan::input_enabler(cx, crate::spv::BuiltIn::Layer)?;
++    Some(plan::builtin_object_through(
++        &mut cx.families.stage_io,
++        crate::spv::BuiltIn::Layer,
++        IoDir::Input,
++        Shape::U32,
++        Some(cap),
++    ))
++}
++
+ /// The global [`declare`] declared for planned object `i`.
+ pub fn object_global(cx: &mut EmitCx<'_>, i: usize) -> BResult<GlobalId> {
+     global(cx, i)
+diff --git a/crates/metal2vulkan/src/lower/stage_io/plan.rs b/crates/metal2vulkan/src/lower/stage_io/plan.rs
+index 742df00..53357fe 100644
+--- a/crates/metal2vulkan/src/lower/stage_io/plan.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/plan.rs
+@@ -299,15 +299,36 @@ pub(super) fn builtin_object(
+     b: crate::spv::BuiltIn,
+     dir: IoDir,
+     shape: Shape,
++) -> usize {
++    builtin_object_through(sp, b, dir, shape, None)
++}
++
++/// [`builtin_object`], declared through enabling capability `enabler` when the builtin has
++/// alternatives ([`builtin_enablers`]).
++pub(super) fn builtin_object_through(
++    sp: &mut StageIoPlan,
++    b: crate::spv::BuiltIn,
++    dir: IoDir,
++    shape: Shape,
++    enabler: Option<crate::spv::Capability>,
+ ) -> usize {
+     sp.object(IoObject::Builtin {
+         builtin: b,
+         dir,
+         shape,
+-        enabler: None,
++        enabler,
+     })
+ }
+ 
++/// The first enabling capability of fragment input builtin `b` whose feature the profile enables.
++pub(super) fn input_enabler(cx: &SelectCx<'_>, b: crate::spv::BuiltIn) -> Option<crate::spv::Capability> {
++    let enabled = &cx.profile.fields().enabled.features;
++    builtin_enablers(b, IoDir::Input)
++        .iter()
++        .find(|(_, f)| enabled.contains(f))
++        .map(|&(cap, _)| cap)
++}
++
+ /// [`builtin`], declared through enabling capability `enabler` when the builtin has
+ /// alternatives ([`builtin_enablers`]).
+ fn builtin_through(

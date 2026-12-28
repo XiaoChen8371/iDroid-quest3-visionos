@@ -1627,6 +1627,9 @@ bool is_protected_daemon(const char* path) {
       "PerfPowerServices",    "seld",                "aonsensed",        "dhcp6d",
       "sntpd",                "ClarityBoard",        "checkerboard",     "idroid-installd",
       "idroid-dns",           "cameracaptured",
+      // visionOS core compositor, window server, spatial shell, and tracking daemons.
+      "wakeboardd",           "polarisd",            "SurfBoard",        "userexperiencemanagerd",
+      "RealityLauncher",
       // macOS core session, input, display, directory, and sandbox daemons.
       "WindowServer",         "hidd",                "opendirectoryd",   "diskarbitrationd",
       "logind",               "loginwindow",         "coreaudiod",       "iconservicesd",

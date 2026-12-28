@@ -21,6 +21,7 @@ inline uint64_t guest_hi() { return g_guest_hi; }
 inline constexpr uint64_t kSharedRegionBase = 0x180000000ull;
 inline constexpr uint64_t kCommpage = 0xFFFFFC000ull;
 inline constexpr uint64_t kCommpageRo = 0xFFFFF4000ull;
+inline constexpr uint64_t kXrPosePage = 0xFFFFF0000ull;
 inline constexpr uint64_t kNestingStart = 0xFC0000000ull;
 inline constexpr uint64_t kNestingEnd = 0x1000000000ull;
 // iOS user ranges (CONFIG_MAP_RANGES): allocations tagged with a heap VM tag

@@ -21,8 +21,14 @@ OPENXR_SDK="${OPENXR_SDK:-work/openxr/sdk}"
 O=build/vr
 rm -rf "$O" && mkdir -p "$O/classes" "$O/dex" "$O/gen" "$O/lib/arm64-v8a"
 
-"$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest vr/AndroidManifest.xml \
-  --java "$O/gen" --version-code 1 --version-name "0.1-vr"
+if [ -d vr/res ]; then
+  "$BT/aapt2" compile --dir vr/res -o "$O/res.zip"
+  "$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest vr/AndroidManifest.xml \
+    --java "$O/gen" --version-code 1 --version-name "0.1-vr" "$O/res.zip"
+else
+  "$BT/aapt2" link --debug-mode -o "$O/base.apk" -I "$JAR" --manifest vr/AndroidManifest.xml \
+    --java "$O/gen" --version-code 1 --version-name "0.1-vr"
+fi
 
 javac --release 8 -Xlint:-options -cp "$JAR" -d "$O/classes" $(find vr/src "$O/gen" -name '*.java')
 find "$O/classes" -name '*.class' > "$O/dex-args.txt"
@@ -41,7 +47,29 @@ CXX="$TOOLCHAIN/aarch64-linux-android29-clang++"
 "$CC" -O2 -Wall -Wextra -fPIE -pie -o "$O/lib/arm64-v8a/libidroidrelay.so" tools/display-relay.c
 cp "$OPENXR_SDK/lib/arm64-v8a/libopenxr_loader.so" "$O/lib/arm64-v8a/"
 
-(cd "$O" && zip -q base.apk lib/arm64-v8a/libvrhost.so lib/arm64-v8a/libopenxr_loader.so lib/arm64-v8a/libidroidrelay.so)
+# Optional standalone on-headset packaging: bundle ikernel, gpu-host, libreims_vgpu,
+# reims-vgpu-compile, and Turnip + hook .so libraries into lib/arm64-v8a/ so Quest 3
+# can boot visionOS natively with zero PC connection after one-time firmware staging.
+STRIP="$TOOLCHAIN/llvm-strip"
+if [ -f build/android/ikernel ]; then
+  cp build/android/ikernel "$O/lib/arm64-v8a/libikernel.so"
+fi
+if [ -n "${STANDALONE_GPU_HOST:-}" ] && [ -f "$STANDALONE_GPU_HOST" ]; then
+  "$STRIP" -o "$O/lib/arm64-v8a/libgpuhost.so" "$STANDALONE_GPU_HOST"
+fi
+if [ -n "${STANDALONE_VGPU_SO:-}" ] && [ -f "$STANDALONE_VGPU_SO" ]; then
+  "$STRIP" -o "$O/lib/arm64-v8a/libreims_vgpu.so" "$STANDALONE_VGPU_SO"
+fi
+if [ -n "${STANDALONE_VGPU_COMPILE:-}" ] && [ -f "$STANDALONE_VGPU_COMPILE" ]; then
+  "$STRIP" -o "$O/lib/arm64-v8a/libreims_vgpu_compile.so" "$STANDALONE_VGPU_COMPILE"
+fi
+if [ -n "${STANDALONE_TURNIP_DIR:-}" ] && [ -d "$STANDALONE_TURNIP_DIR" ]; then
+  for so in "$STANDALONE_TURNIP_DIR"/*.so; do
+    [ -f "$so" ] && cp "$so" "$O/lib/arm64-v8a/"
+  done
+fi
+
+(cd "$O" && zip -q -r base.apk lib/arm64-v8a)
 
 KS="build/debug.keystore"
 if [ ! -f "$KS" ]; then

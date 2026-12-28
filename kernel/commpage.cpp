@@ -2,19 +2,23 @@
 
 // The commpages: the read-write one at 0xFFFFFC000 and the read-only one at 0xFFFFF4000
 // (layout version 1). Offsets from xnu osfmk/arm/cpu_capabilities.h.
+#include <fcntl.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <ctime>
 #include <initializer_list>
 
 #include "commpage.h"
 #include "cpu_topo.h"
+#include "fileport.h"
 #include "log.h"
 #include "signals.h"
 #include "quiescent.h"
@@ -66,6 +70,12 @@ static_assert(sizeof(Shared) <= kSharedSize);
 // Where it is mapped, for good: a new program's page comes in the old one's place, as a thread of
 // the old program may be in the middle of a step.
 Shared* g_shared = nullptr;
+
+// Single pre-fork memfd backing vm::kXrPosePage across every guest process.
+int g_xr_pose_fd = -1;
+XrPoseShared* g_xr_pose = nullptr;
+std::atomic<bool> g_xr_pose_logged{false};
+std::atomic<bool> g_xr_gaze_logged{false};
 
 // Host HWCAPs -> Darwin cpu_capabilities64.
 uint64_t capabilities(int ncpu) {
@@ -131,6 +141,88 @@ void quiescent_tick() {
     quiescent::publish(counter, g_shared->pace, step, cntvct);
 }
 
+void init_xr_pose() {
+  if (g_xr_pose_fd >= 0 && g_xr_pose) return;
+  const int raw_fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-xrpose", 1 /*MFD_CLOEXEC*/));
+  if (raw_fd < 0 || ftruncate(raw_fd, static_cast<off_t>(vm::kPage)) != 0) {
+    if (raw_fd >= 0) close(raw_fd);
+    logf("ikernel: xr-pose: memfd init failed (errno %d)", errno);
+    return;
+  }
+  const int high_fd = fcntl(raw_fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
+  close(raw_fd);
+  if (high_fd < 0) {
+    logf("ikernel: xr-pose: dup private fd failed (errno %d)", errno);
+    return;
+  }
+  void* rw = mmap(nullptr, vm::kPage, PROT_READ | PROT_WRITE, MAP_SHARED, high_fd, 0);
+  if (rw == MAP_FAILED) {
+    close(high_fd);
+    logf("ikernel: xr-pose: host mmap failed (errno %d)", errno);
+    return;
+  }
+  g_xr_pose_fd = high_fd;
+  g_xr_pose = static_cast<XrPoseShared*>(rw);
+  memset(g_xr_pose, 0, sizeof(*g_xr_pose));
+  g_xr_pose->hmd_quat[3] = 1.0f;
+  g_xr_pose->gaze_quat[3] = 1.0f;
+}
+
+bool is_internal_fd(int fd) {
+  return g_xr_pose_fd >= 0 && fd == g_xr_pose_fd;
+}
+
+void update_xr_pose(const float pos[3], const float quat[4], uint32_t flags) {
+  if (!g_xr_pose || !pos || !quat) return;
+  for (int i = 0; i < 3; ++i)
+    if (!std::isfinite(pos[i])) return;
+  for (int i = 0; i < 4; ++i)
+    if (!std::isfinite(quat[i])) return;
+
+  float p[4] = {
+      std::clamp(pos[0], -100.0f, 100.0f),
+      std::clamp(pos[1], -100.0f, 100.0f),
+      std::clamp(pos[2], -100.0f, 100.0f),
+      0.0f,
+  };
+  float qx = quat[0], qy = quat[1], qz = quat[2], qw = quat[3];
+  const float qlen = std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+  float q[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  if (qlen > 1e-6f) {
+    const float inv = (qw < 0.0f ? -1.0f : 1.0f) / qlen;
+    q[0] = qx * inv;
+    q[1] = qy * inv;
+    q[2] = qz * inv;
+    q[3] = qw * inv;
+  }
+
+  const bool update_hmd = (flags == 0u) || ((flags & kXrPoseFlagHmd) != 0u);
+  const bool update_gaze =
+      ((flags & kXrPoseFlagGaze) != 0u) || (update_hmd && ((flags & kXrPoseFlagIndependent) == 0u));
+
+  if (update_hmd) {
+    memcpy(g_xr_pose->hmd_pos, p, sizeof(p));
+    memcpy(g_xr_pose->hmd_quat, q, sizeof(q));
+  }
+  if (update_gaze) {
+    memcpy(g_xr_pose->gaze_pos, p, sizeof(p));
+    memcpy(g_xr_pose->gaze_quat, q, sizeof(q));
+  }
+  const uint32_t mask = (update_hmd ? kXrPoseFlagHmd : 0u) | (update_gaze ? kXrPoseFlagGaze : 0u);
+  __atomic_fetch_or(&g_xr_pose->flags, mask, __ATOMIC_RELEASE);
+  __atomic_fetch_add(&g_xr_pose->seq, 1u, __ATOMIC_RELEASE);
+
+  if (update_hmd && !g_xr_pose_logged.exchange(true, std::memory_order_relaxed)) {
+    logf("ikernel: xr-pose: first 6DoF pose pos=(%.3f,%.3f,%.3f) quat=(%.3f,%.3f,%.3f,%.3f)",
+         p[0], p[1], p[2], q[0], q[1], q[2], q[3]);
+  }
+  if ((flags & kXrPoseFlagGaze) && !update_hmd &&
+      !g_xr_gaze_logged.exchange(true, std::memory_order_relaxed)) {
+    logf("ikernel: xr-pose: first 3D gaze pos=(%.3f,%.3f,%.3f) quat=(%.3f,%.3f,%.3f,%.3f)",
+         p[0], p[1], p[2], q[0], q[1], q[2], q[3]);
+  }
+}
+
 void install() {
   const int fd = static_cast<int>(syscall(SYS_memfd_create, "ikernel-commpage", 1 /*MFD_CLOEXEC*/));
   void* shared = fd >= 0 && ftruncate(fd, kSharedSize) == 0
@@ -143,6 +235,12 @@ void install() {
            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
     fatal("commpage map failed");
   close(fd);
+  if (g_xr_pose_fd >= 0) {
+    if (mmap(reinterpret_cast<void*>(vm::kXrPosePage), vm::kPage, PROT_READ, MAP_SHARED | MAP_FIXED,
+             g_xr_pose_fd, 0) == MAP_FAILED)
+      fatal("xr pose page map failed");
+    vm::mark(vm::kXrPosePage, vm::kPage, true);
+  }
   for (uint64_t addr : {vm::kCommpage, vm::kCommpageRo}) vm::mark(addr, vm::kPage, true);
   g_shared = static_cast<Shared*>(shared);
   g_shared->pace.store(cntvct() & ~1ull, std::memory_order_relaxed);

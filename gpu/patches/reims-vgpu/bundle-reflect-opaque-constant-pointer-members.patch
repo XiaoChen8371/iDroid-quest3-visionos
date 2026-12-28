@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Codex <codex@local.invalid>
+Date: Tue, 22 Dec 2026 23:03:00 +0800
+Subject: [PATCH] bundle: reflect opaque constant pointer members
+
+An AIR argument buffer can contain a constant pointer whose pointee
+has no layout, size or alignment. Keep the pointer slot and leave its
+pointee size at zero. Dropping the entire stage also hides unrelated
+resource bindings from the client.
+
+Restrict this to single, named constant pointers in eight-byte member
+slots. Check that a following binding survives and a top-level buffer
+with incomplete type metadata still fails.
+
+Upstream-Status: Pending
+Signed-off-by: Codex <codex@local.invalid>
+---
+
+diff --git a/guest/bundle/src/RgfxPipelineReflection.mm b/guest/bundle/src/RgfxPipelineReflection.mm
+index 0a3f80e..5f4b9fc 100644
+--- a/guest/bundle/src/RgfxPipelineReflection.mm
++++ b/guest/bundle/src/RgfxPipelineReflection.mm
+@@ -957,7 +957,14 @@ struct Maker {
+ 			fail([NSString stringWithFormat:@"a binding of %s was not measured", n.kind.c_str()]);
+ 			return nil;
+ 		}
+-		if (!n.hasAddressSpace || !n.hasTypeSize || !n.hasTypeAlign) {
++		// A constant pointer inside an argument buffer may name an opaque struct.
++		// AIR describes the pointer slot but omits the pointee's layout, size and
++		// alignment. Keep the binding and report zero known bytes for the pointee.
++		// The slot width is not the size of the structure it points to.
++		const bool opaque = m && m->size == 8 && !m->arrayLength && !argumentBuffer &&
++		                    n.hasAddressSpace && n.addressSpace == 2 && !n.hasTypeSize &&
++		                    !n.hasTypeAlign && !n.layout && !n.typeName.empty() && n.count == 1;
++		if (!n.hasAddressSpace || (!opaque && (!n.hasTypeSize || !n.hasTypeAlign))) {
+ 			fail(@"a buffer of no address space or pointee");
+ 			return nil;
+ 		}
+@@ -968,7 +975,7 @@ struct Maker {
+ 			st = structType(*n.layout, argumentBuffer);
+ 			if (st == nil)
+ 				return nil;
+-		} else if (argumentBuffer || !valueType(n.typeName, type, align)) {
++		} else if (argumentBuffer || (!opaque && !valueType(n.typeName, type, align))) {
+ 			fail([NSString stringWithFormat:@"a buffer of %s was not measured", n.typeName.c_str()]);
+ 			return nil;
+ 		}
+diff --git a/guest/bundle/tests/gl_tests.mm b/guest/bundle/tests/gl_tests.mm
+index 37e22c2..9a2b830 100644
+--- a/guest/bundle/tests/gl_tests.mm
++++ b/guest/bundle/tests/gl_tests.mm
+@@ -1987,6 +1987,53 @@ void test_stage_in_specialized()
+ 		for (const RgfxGLStageIn &c : changed)
+ 			CHECK(c.key() != heaven.key());
+ 	}
++	// A nested constant pointer with no pointee layout must not erase its
++	// enclosing buffer or the bindings that follow it.
++	{
++		RgfxAirNode buffer;
++		buffer.kind = "air.indirect_buffer";
++		buffer.name = "parameters";
++		buffer.typeName = "Parameters";
++		buffer.hasLocation = buffer.hasAddressSpace = buffer.hasTypeSize = buffer.hasTypeAlign = true;
++		buffer.addressSpace = 2;
++		buffer.access = RgfxAirAccess::Read;
++		buffer.count = 1;
++		buffer.index = 3;
++		buffer.typeSize = buffer.typeAlign = 8;
++		RgfxAirNode inner = buffer;
++		inner.kind = "air.buffer";
++		inner.name = "items";
++		inner.typeName = "OpaqueRecord";
++		inner.index = 0;
++		inner.hasTypeSize = inner.hasTypeAlign = false;
++		inner.typeSize = inner.typeAlign = 0;
++		RgfxAirMember member;
++		member.name = inner.name;
++		member.typeName = inner.typeName;
++		member.size = 8;
++		member.indirect = std::make_shared<RgfxAirNode>(inner);
++		buffer.layout = std::make_shared<std::vector<RgfxAirMember>>(1, member);
++		RgfxAirNode sampler;
++		sampler.kind = "air.sampler";
++		sampler.name = "filter";
++		sampler.hasLocation = true;
++		sampler.count = 1;
++		RgfxAirEntries module;
++		RgfxAirEntry entry;
++		entry.stage = RgfxAirEntryStage::Kernel;
++		entry.arguments = {buffer, sampler};
++		module.entries = {entry};
++		RgfxStageReflection stage;
++		NSString *reason = nil;
++		CHECK(RgfxStageReflectionOfEntry(module, module.entries[0], nullptr, 0, @"stageInBuffer", {}, stage,
++		                                 &reason, true));
++		CHECK(stage.bindings.count == 2);
++		// An ordinary top-level buffer still needs complete type information.
++		module.entries[0].arguments = {inner};
++		RgfxStageReflection invalid;
++		CHECK(!RgfxStageReflectionOfEntry(module, module.entries[0], nullptr, 0, @"stageInBuffer", {}, invalid,
++		                                  &reason, true));
++	}
+ 	// The kernel's reflection lists its stage input region's built-ins as Metal does (measured:
+ 	// built-in types 15 and 16, of uint2, on the M3 Max under macOS 27.0.1 and the AMD Radeon Pro
+ 	// 5300M and the Intel UHD Graphics 630 under macOS 26.7.1; m3-max-30339 to 30341).

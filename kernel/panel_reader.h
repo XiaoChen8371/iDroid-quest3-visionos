@@ -18,6 +18,7 @@ constexpr uint32_t kGamepadDeviceMagic = 0x44474449; // 'IDGD'
 constexpr uint32_t kMouseDeviceMagic = 0x444d4449;   // 'IDMD'
 constexpr uint32_t kMouseMagic = 0x524d4449;         // 'IDMR'
 constexpr uint32_t kPadTouchMagic = 0x54474449;      // 'IDGT'
+constexpr uint32_t kHeadPoseMagic = 0x50484449;      // 'IDHP' (36B: magic, flags, pos[3], quat[4])
 // An external device's record: the 20-byte header, then DeviceInfo's uuid and name.
 constexpr size_t kDeviceRecordSize = 20 + 40 + 128;
 
@@ -25,6 +26,7 @@ constexpr size_t kDeviceRecordSize = 20 + 40 + 128;
 constexpr size_t record_size(uint32_t magic) {
   switch (magic) {
     case kDeviceMotionMagic: return 48;  // magic + 10 floats + padding
+    case kHeadPoseMagic: return 36;      // magic + flags + pos[3] + quat[4]
     case kMouseMagic:
     case kGamepadMagic: return 32;
     case kPadTouchMagic: return 24;

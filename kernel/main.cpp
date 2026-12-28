@@ -132,7 +132,9 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--poke") && i + 1 < argc) {
       char* end;
       uint64_t addr = strtoull(argv[++i], &end, 16);
-      if (*end == '=') poke_add(addr, static_cast<uint32_t>(strtoul(end + 1, nullptr, 16)));
+      uint32_t expected = 0;
+      if (*end == ':') expected = static_cast<uint32_t>(strtoul(end + 1, &end, 16));
+      if (*end == '=') poke_add(addr, static_cast<uint32_t>(strtoul(end + 1, nullptr, 16)), expected);
     }
     else if (!strcmp(argv[i], "--probe") && i + 1 < argc) {
       char* end;
@@ -338,6 +340,7 @@ int main(int argc, char** argv) {
   }
   cpu_topo::init();
   shm::init();
+  commpage::init_xr_pose();
   sandbox::init();
   if (bluetooth::socket_path) bluetooth::audio::init();
   trap::init_status_lock();  // serialize file status flag updates across guest processes

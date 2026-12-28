@@ -190,7 +190,7 @@ void probe_add(uint64_t addr, int hits, int reg = -1, int64_t off = 0, int64_t o
 void probes_arm();
 void probes_before_fork();
 void probes_after_fork();
-void poke_add(uint64_t addr, uint32_t insn);
+void poke_add(uint64_t addr, uint32_t insn, uint32_t expected = 0);
 void probes_enable(bool on);
 bool probes_configured();
 extern uint32_t g_probe_after;

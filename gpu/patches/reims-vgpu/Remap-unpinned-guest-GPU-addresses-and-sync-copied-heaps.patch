@@ -1,0 +1,341 @@
+From: iDroid Quest 3 Standalone <dev@visiondroid.local>
+Subject: [PATCH] Remap unpinned guest GPU addresses and sync copied heaps/buffers
+
+When VK_EXT_external_memory_host / address pinning is unavailable (e.g. Quest 3
+Turnip) and gpu-host does not negotiate RGFX_FEATURE_POOL / BUFFER_ESCAPED,
+ReimsGraphics.bundle writes guest-picked VA addresses in [0x4000_0000_0000,
+0x8000_0000_0000) into Metal argument buffers while Vulkan allocates real
+VkDeviceAddresses elsewhere. Track unpinned (guest_va -> vk_bda) ranges via
+RAII PinGuards on RtBuffer/RtHeap, relocate 16-byte aligned pointers during
+copied-page upload, and register copied heaps/buffers with context.escapes.
+
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs	2026-12-19 22:14:06.243719300 +0800
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs	2026-12-25 00:20:10.538398401 +0800
+@@ -2071,6 +2071,7 @@
+         // copy's own (the caller's).
+         unsafe {
+             std::ptr::copy_nonoverlapping(home.as_ptr(), copy.as_ptr(), len);
++            pin_remap::relocate_bytes(copy.as_ptr(), len);
+             copy.as_ptr().add(len).write_bytes(0, cap - len);
+         }
+         Some(Copied {
+@@ -2142,6 +2143,7 @@
+             });
+             // SAFETY: as above. The guest may have written since the fast comparison.
+             unsafe { read_chunk(home, &mut now) };
++            pin_remap::relocate_words(&mut now);
+             if now != *was {
+                 runs.add(chunk);
+                 for (i, (word, was)) in now.iter().zip(was.iter_mut()).enumerate() {
+@@ -2226,6 +2228,7 @@
+                     self.copy.as_ptr().add(at),
+                     past - at,
+                 );
++                pin_remap::relocate_bytes(self.copy.as_ptr().add(at), past - at);
+             }
+             written += (past - at).to_u64();
+         }
+@@ -2301,7 +2304,10 @@
+         // SAFETY: the pages' `len` bytes are readable until the copy goes (`new`'s contract), and
+         // the copy's first `len` bytes its own; a raw copy, as memory others write at any time is
+         // read.
+-        unsafe { std::ptr::copy_nonoverlapping(self.home.as_ptr(), self.copy.as_ptr(), self.len) };
++        unsafe {
++            std::ptr::copy_nonoverlapping(self.home.as_ptr(), self.copy.as_ptr(), self.len);
++            pin_remap::relocate_bytes(self.copy.as_ptr(), self.len);
++        }
+         self.len.to_u64()
+     }
+ }
+@@ -4067,3 +4073,113 @@
+         Ok(())
+     }
+ }
++
++
++/// Maps guest-picked GPU addresses in [RGFX_CONTEXT_VA_BASE, RGFX_CONTEXT_VA_END)
++/// (`0x0000_4000_0000_0000..0x0000_8000_0000_0000`) to the real Vulkan `VkDeviceAddress`
++/// when `VK_EXT_external_memory_host` / address pinning is unavailable (e.g. Quest 3 Turnip).
++pub(super) mod pin_remap {
++    use std::sync::atomic::{AtomicU64, Ordering};
++    use std::sync::{OnceLock, RwLock};
++
++    struct Entry {
++        id: u64,
++        pin_start: u64,
++        pin_end: u64,
++        real_start: u64,
++    }
++
++    static TABLE: OnceLock<RwLock<Vec<Entry>>> = OnceLock::new();
++    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
++    static REG_LOGS: AtomicU64 = AtomicU64::new(0);
++    static REMAP_LOGS: AtomicU64 = AtomicU64::new(0);
++
++    fn table() -> &'static RwLock<Vec<Entry>> {
++        TABLE.get_or_init(|| RwLock::new(Vec::new()))
++    }
++
++    /// RAII guard keeping an unpinned guest->Vulkan BDA range alive until its buffer/heap drops.
++    pub(crate) struct PinGuard {
++        id: u64,
++    }
++
++    impl Drop for PinGuard {
++        fn drop(&mut self) {
++            if let Ok(mut tbl) = table().write() {
++                tbl.retain(|e| e.id != self.id);
++            }
++        }
++    }
++
++    /// Registers an unpinned guest address range `[pin, pin + len)` -> `[real, real + len)`.
++    pub(crate) fn register(pin: u64, len: u64, real: u64) -> Option<PinGuard> {
++        if len == 0 || pin == real || (pin >> 46) != 1 || real == 0 {
++            return None;
++        }
++        let pin_end = pin.checked_add(len)?;
++        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
++        if let Ok(mut tbl) = table().write() {
++            // Remove any stale overlapping entry at the exact same pin before inserting.
++            tbl.retain(|e| !(e.pin_start == pin && e.pin_end == pin_end));
++            tbl.push(Entry { id, pin_start: pin, pin_end, real_start: real });
++        }
++        let n = REG_LOGS.fetch_add(1, Ordering::Relaxed);
++        if n < 24 {
++            eprintln!("pin-remap: reg #{n} guest={pin:#x}..{pin_end:#x} ({len} B) -> vk={real:#x}");
++        }
++        Some(PinGuard { id })
++    }
++
++    /// Translates a 16-byte aligned 64-bit guest pointer in `[0x4000_0000_0000, 0x8000_0000_0000)`
++    /// to its real Vulkan BDA. Requiring 16-byte alignment (`(w & 0xf) == 0`) and excluding raw
++    /// `0x4000_0000_0000` (which collides with `v4half(0, 0, 2.0h, 0)`) prevents integer/half data
++    /// from ever being mis-remapped.
++    #[inline]
++    pub(super) fn relocate_word(w: u64) -> u64 {
++        if (w >> 46) != 1 || (w & 0xf) != 0 || w == 0x4000_0000_0000 {
++            return w;
++        }
++        if let Ok(tbl) = table().read() {
++            for e in tbl.iter().rev() {
++                if w >= e.pin_start && w < e.pin_end {
++                    let mapped = e.real_start.wrapping_add(w - e.pin_start);
++                    let n = REMAP_LOGS.fetch_add(1, Ordering::Relaxed);
++                    if n < 24 {
++                        eprintln!("pin-remap: hit #{n} guest={w:#x} -> vk={mapped:#x}");
++                    }
++                    return mapped;
++                }
++            }
++        }
++        w
++    }
++
++    /// Relocates all 16-byte aligned 64-bit guest pointers inside a chunk of u64 words in-place.
++    #[inline]
++    pub(super) fn relocate_words(words: &mut [u64]) {
++        for w in words.iter_mut() {
++            if (*w >> 46) == 1 && (*w & 0xf) == 0 && *w != 0x4000_0000_0000 {
++                *w = relocate_word(*w);
++            }
++        }
++    }
++
++    /// Relocates all 16-byte aligned 64-bit guest pointers inside `[ptr, ptr + len)` in-place.
++    ///
++    /// # Safety
++    /// `ptr` must be 8-byte aligned and valid for `len` bytes of read+write access.
++    pub(super) unsafe fn relocate_bytes(ptr: *mut u8, len: usize) {
++        let count = len / 8;
++        let words = ptr.cast::<u64>();
++        for i in 0..count {
++            let p = unsafe { words.add(i) };
++            let w = unsafe { p.read() };
++            if (w >> 46) == 1 && (w & 0xf) == 0 && w != 0x4000_0000_0000 {
++                let m = relocate_word(w);
++                if m != w {
++                    unsafe { p.write(m) };
++                }
++            }
++        }
++    }
++}
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs	2026-12-19 22:13:56.744479300 +0800
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs	2026-12-25 00:20:10.540887601 +0800
+@@ -566,6 +566,8 @@
+     /// The guest's object id for it, which its release's entry in the device's history names
+     /// (`super::fault`).
+     named: super::fault::Named,
++    /// Keeps an unpinned guest->Vulkan BDA remap entry live for this buffer.
++    pin_guard: OnceLock<super::copied::pin_remap::PinGuard>,
+ }
+ 
+ /// What a deferred buffer's memory is made of at its first use (the module's docs, "Deferred
+@@ -1269,6 +1271,7 @@
+         copied: None,
+         pending: None,
+         escaped_import: None,
++        pin_guard: OnceLock::new(),
+     }))
+ }
+ 
+@@ -1423,7 +1426,12 @@
+         Storage::Private => own(device, sel, rt::MemoryClass::Private, length),
+         Storage::Managed => own_managed(device, sel, length),
+     }?;
+-    Ok(buffer(device, made, o.answered))
++    let real = made.gpu_address();
++    let out = buffer(device, made, o.answered);
++    if let Some(pin) = pin {
++        out.set_pin_guard(super::copied::pin_remap::register(pin.at, length, real));
++    }
++    Ok(out)
+ }
+ 
+ /// The buffer's handle, of rt's buffer `rt` answering `options`.
+@@ -1468,6 +1476,7 @@
+         copied,
+         pending,
+         escaped_import,
++        pin_guard: OnceLock::new(),
+     })
+ }
+ 
+@@ -1499,6 +1508,7 @@
+         copied: None,
+         pending: None,
+         escaped_import: None,
++        pin_guard: OnceLock::new(),
+     })
+ }
+ 
+@@ -1826,7 +1836,12 @@
+         super::copied::of(block.id),
+         super::copied::import_of(block.id),
+     );
+-    Ok(buffer_of(device, made, o.answered, placed, deallocator))
++    let real = made.gpu_address();
++    let out = buffer_of(device, made, o.answered, placed, deallocator);
++    if let Some(pin) = pin {
++        out.set_pin_guard(super::copied::pin_remap::register(pin.at, length, real));
++    }
++    Ok(out)
+ }
+ 
+ /// rt's no-copy buffer of `length` bytes at `bytes`, an offset in a block, of `storage`, for `sel`:
+@@ -2817,6 +2832,13 @@
+     /// as Metal's, and for a deferred one whose memory is not made; a buffer in a dma-buf's block
+     /// answers the host's mapping of its pages, and one in a copy's block the pages it copies
+     /// (`KnownBlocks::contents_of`).
++    /// Attaches an unpinned guest->Vulkan BDA remap guard to this buffer.
++    pub(super) fn set_pin_guard(&self, guard: Option<super::copied::pin_remap::PinGuard>) {
++        if let Some(g) = guard {
++            let _ = self.pin_guard.set(g);
++        }
++    }
++
+     pub(crate) fn host_contents(&self) -> HostPtr {
+         // A deferred buffer, Private, whose memory is not made: none to answer.
+         let Some(made) = self.rt.get() else {
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs	2026-12-19 22:13:48.891395000 +0800
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/heap.rs	2026-12-25 00:20:10.541378201 +0800
+@@ -158,6 +158,8 @@
+     /// The guest's object id for it, which its release's entry in the device's history names
+     /// (`super::fault`).
+     named: super::fault::Named,
++    /// Keeps an unpinned guest->Vulkan BDA remap entry live for this heap.
++    pin_guard: std::sync::OnceLock<super::copied::pin_remap::PinGuard>,
+ }
+ 
+ impl Drop for RtHeap {
+@@ -182,6 +184,13 @@
+ 
+ impl RtHeap {
+     /// The copy of host pages it lies over, where it lies over one (`super::copied`).
++    /// Attaches an unpinned guest->Vulkan BDA remap guard to this heap.
++    pub(super) fn set_pin_guard(&self, guard: Option<super::copied::pin_remap::PinGuard>) {
++        if let Some(g) = guard {
++            let _ = self.pin_guard.set(g);
++        }
++    }
++
+     pub(super) fn copied(&self) -> Option<&Arc<super::copied::Copied>> {
+         self.copied.as_ref()
+     }
+@@ -289,7 +298,12 @@
+         buffer::read_only(SEL);
+     }
+     let placed = (block, block_address, offset);
+-    Ok(heap(device, placed, size, placement, options, None))
++    let real = block_address.wrapping_add(offset);
++    let out = heap(device, placed, size, placement, options, None);
++    if let Some(pin) = pin {
++        out.set_pin_guard(super::copied::pin_remap::register(pin, size, real));
++    }
++    Ok(out)
+ }
+ 
+ /// A block of `class` of the `size` bytes of a heap of its own, for `sel`, zeroed: a Shared one
+@@ -379,7 +393,12 @@
+         buffer::read_only(SEL);
+     }
+     let placed = (block, block_address, offset);
+-    Ok(heap(device, placed, size, placement, options, deallocator))
++    let real = block_address.wrapping_add(offset);
++    let out = heap(device, placed, size, placement, options, deallocator);
++    if let Some(pin) = pin {
++        out.set_pin_guard(super::copied::pin_remap::register(pin, size, real));
++    }
++    Ok(out)
+ }
+ 
+ /// The GPU address of the first byte of `block`, which rt took or imported for a heap of `sel`
+@@ -417,6 +436,7 @@
+         escaped_import: super::copied::import_of(block.id),
+         block,
+         deallocator: Mutex::new(deallocator),
++        pin_guard: std::sync::OnceLock::new(),
+     })
+ }
+ 
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs	2026-12-19 22:14:05.239289500 +0800
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs	2026-12-25 00:20:10.545625101 +0800
+@@ -5643,12 +5643,18 @@
+                     at: m.region_offset,
+                     length: m.length,
+                 };
++                // Sync copied host-memory buffers on commit even when BUFFER_ESCAPED is not negotiated.
++                let listed = buffer.escaped_copy().map(|imp| {
++                    let context = self.context_made(context_of(m.obj_id));
++                    escape::Listed::new(&context.escapes, imp)
++                });
+                 // A no-copy buffer, whose identity the guest notes as it escapes.
+-                let entry = Entry::of(ObjHandle::Buffer(buffer))
++                let mut entry = Entry::of(ObjHandle::Buffer(buffer))
+                     .over(Some((m.region_offset, m.length)))
+                     .with_bytes(Some(bytes))
+                     .escapes(escape::Escape::made(escape::NoCopy::HostMemory))
+                     .counted(live);
++                entry.listed = listed;
+                 self.store(m.obj_id, entry);
+                 Ok(Ok(()))
+             }
+@@ -5755,7 +5761,7 @@
+                 match made.heap {
+                     Some(heap) => {
+                         let live = self.made_as(unkept::Kind::Region, pin, heap.gpu_address());
+-                        let listed = heap.non_coherent_import().map(|imp| {
++                        let listed = heap.escaped_copy().map(|imp| {
+                             let context = self.context_made(context_of(m.obj_id));
+                             escape::Listed::new(&context.escapes, imp)
+                         });
+@@ -5828,7 +5834,7 @@
+                         .map(|heap| {
+                             let pin = desc.pinned_gpu_address;
+                             let live = self.made_as(unkept::Kind::Pool, pin, heap.gpu_address());
+-                            let listed = heap.non_coherent_import().map(|imp| {
++                            let listed = heap.escaped_copy().map(|imp| {
+                                 let context = self.context_made(context_of(m.obj_id));
+                                 escape::Listed::new(&context.escapes, imp)
+                             });

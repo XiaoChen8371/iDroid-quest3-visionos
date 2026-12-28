@@ -962,3 +962,54 @@ func TestDataCmdSpringBoardPreservesXMLAndRejectsSymlink(t *testing.T) {
 		t.Fatalf("symlink target was modified by dataCmd")
 	}
 }
+
+func TestPrepareDataVisionPreferences(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	disks := filepath.Join(base, "disks")
+	if err := os.MkdirAll(disks, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(disks, "disk0s1"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sysDir := filepath.Join(root, "System/Library/CoreServices")
+	if err := os.MkdirAll(sysDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "Library/Preferences"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(sysDir, "SystemVersion.plist"), map[string]any{
+		"ProductName":         "visionOS",
+		"ProductBuildVersion": "24B156",
+		"ProductVersion":      "27.2.1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := dataCmd([]string{"-root", root, "-ikernel", "/nonexistent"}); err != nil {
+		t.Fatalf("dataCmd visionOS: %v", err)
+	}
+
+	rsDoc, _ := readSpringBoardPlist(t, filepath.Join(root, "private/var/Managed Preferences/mobile/com.apple.RealitySimulation.plist"))
+	if rsDoc["SimulatedHeadset"] != true {
+		t.Fatalf("com.apple.RealitySimulation.plist missing SimulatedHeadset=true: %#v", rsDoc)
+	}
+	if rsDoc["SeparateDepthStencil"] != false {
+		t.Fatalf("com.apple.RealitySimulation.plist SeparateDepthStencil mismatch: %#v", rsDoc)
+	}
+
+	for _, rel := range []string{
+		"private/var/Managed Preferences/mobile/com.apple.SurfBoard.plist",
+		"private/var/mobile/Library/Preferences/com.apple.SurfBoard.plist",
+		"private/var/root/Library/Preferences/com.apple.SurfBoard.plist",
+		"Library/Preferences/com.apple.SurfBoard.plist",
+	} {
+		sfbDoc, _ := readSpringBoardPlist(t, filepath.Join(root, rel))
+		if sfbDoc["AutoLockEnabled"] != false || sfbDoc["IdleSleepEnabled"] != false ||
+			sfbDoc["AllowLaunchDuringNoARKitTracking"] != true {
+			t.Fatalf("%s mismatch: %#v", rel, sfbDoc)
+		}
+	}
+}

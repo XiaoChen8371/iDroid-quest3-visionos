@@ -4,7 +4,31 @@
 #include <cstdint>
 
 namespace idroid::commpage {
-// Maps and fills both commpages. Call after vm::reserve_all().
+// Cross-process shared 6DoF XR pose page mapped read-only in every guest at vm::kXrPosePage
+// (0xFFFFF0000) and updated directly by ikernel's hostlink 'IDHP' handler.
+struct alignas(64) XrPoseShared {
+  float hmd_pos[4];    // +0x00: px, py, pz, 0.0f (meters, OpenXR right-handed)
+  float hmd_quat[4];   // +0x10: qx, qy, qz, qw (unit quaternion)
+  float gaze_pos[4];   // +0x20: optional gaze origin/pos
+  float gaze_quat[4];  // +0x30: optional gaze unit quaternion
+  uint32_t seq;        // +0x40: increments on each update
+  uint32_t flags;      // +0x44: bit 0 = live 6DoF pose received
+  float fov_tan_h;     // +0x48: optional horizontal half-FOV tangent
+  float fov_tan_v;     // +0x4c: optional vertical half-FOV tangent
+};
+static_assert(sizeof(XrPoseShared) <= 0x100);
+
+inline constexpr uint32_t kXrPoseFlagHmd = 1u << 0;
+inline constexpr uint32_t kXrPoseFlagGaze = 1u << 1;
+inline constexpr uint32_t kXrPoseFlagIndependent = 1u << 2;
+
+// Allocates the single cross-process XR pose memfd. Call once in main() before fork().
+void init_xr_pose();
+// Updates the live 6DoF head and/or 3D gaze pose visible at vm::kXrPosePage in all guest processes.
+void update_xr_pose(const float pos[3], const float quat[4], uint32_t flags = kXrPoseFlagHmd);
+bool is_internal_fd(int fd);
+
+// Maps and fills both commpages (and the shared XR pose page). Call after vm::reserve_all().
 void install();
 // mach_timebase_info: ticks * numer / denom = nanoseconds.
 inline constexpr uint64_t kTimebaseNumer = 125, kTimebaseDenom = 3;

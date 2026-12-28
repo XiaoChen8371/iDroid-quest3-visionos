@@ -137,14 +137,15 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 			"DepthPixelFormat":                  "MTLPixelFormatDepth32Float_Stencil8",
 			"VRREnabled":                        false,
 			"VirtualDisplayWidth":               1920,
-			"VirtualDisplayHeight":              1440,
+			"VirtualDisplayHeight":              1728,
 			"VirtualDisplayPointScale":          2,
 			"VirtualDisplayRefreshRate":         60,
+			"SimulatedHeadset":                  true,
 			"SimulateOnHeadRevealNextBoot":      true,
 			"SuppressLogoOnNextBoot":            true,
 			"DisplayRevealValidHeadPoseTimeout": 0,
 			"InitialBootUserActiveDelay":        0,
-			"ShowCursor":                        true,
+			"ShowCursor":                        false,
 		}
 		for _, p := range []string{
 			filepath.Join(managed, "com.apple.RealitySimulation.plist"),
@@ -153,6 +154,21 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 			filepath.Join(root, "Library/Preferences/com.apple.RealitySimulation.plist"),
 		} {
 			if err := writePlist(p, rsPrefs); err != nil {
+				return err
+			}
+		}
+		sfbPrefs := map[string]any{
+			"AutoLockEnabled":                  false,
+			"IdleSleepEnabled":                 false,
+			"AllowLaunchDuringNoARKitTracking": true,
+		}
+		for _, p := range []string{
+			filepath.Join(managed, "com.apple.SurfBoard.plist"),
+			filepath.Join(v, "mobile/Library/Preferences/com.apple.SurfBoard.plist"),
+			filepath.Join(v, "root/Library/Preferences/com.apple.SurfBoard.plist"),
+			filepath.Join(root, "Library/Preferences/com.apple.SurfBoard.plist"),
+		} {
+			if err := writePlist(p, sfbPrefs); err != nil {
 				return err
 			}
 		}

@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "battery.h"
+#include "commpage.h"
 #include "sensors.h"
 #include "log.h"
 #include "panel_reader.h"
@@ -297,6 +298,12 @@ void* touch_main(void* arg) {
       client->wants_color = w[0] != 0;
       pthread_cond_broadcast(&g_cond);
       pthread_mutex_unlock(&g_lock);
+      continue;
+    } else if (magic == kHeadPoseMagic) {
+      float pos[3], quat[4];
+      memcpy(pos, pkt + 8, sizeof(pos));
+      memcpy(quat, pkt + 20, sizeof(quat));
+      commpage::update_xr_pose(pos, quat, w[0]);
       continue;
     } else {
       break;
@@ -1046,14 +1053,28 @@ void* torch_main(void*) {
   return nullptr;
 }
 
-// Binds and listens on a Unix stream socket in the app's private directory, cleaning up
-// any stale socket left by a dead ikernel under an advisory lock.
+// Binds and listens on a Unix stream socket (abstract namespace when path begins with '@',
+// otherwise a filesystem socket cleaned up under an advisory lock).
 int listen_unix(const char* path, const char* name, int backlog) {
   sockaddr_un addr{};
   addr.sun_family = AF_UNIX;
-  if (strlen(path) >= sizeof addr.sun_path) {
+  const size_t plen = strlen(path);
+  if (plen == 0 || plen >= sizeof addr.sun_path) {
     logf("ikernel: %s link: socket path is too long", name);
     return -1;
+  }
+  if (path[0] == '@') {
+    memcpy(addr.sun_path, path, plen);
+    addr.sun_path[0] = '\0';
+    const socklen_t alen = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + plen);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    bool ok = fd >= 0 && bind(fd, reinterpret_cast<sockaddr*>(&addr), alen) == 0 && listen(fd, backlog) == 0;
+    if (!ok) {
+      logf("ikernel: %s link: cannot listen on %s: errno %d", name, path, errno);
+      if (fd >= 0) close(fd);
+      return -1;
+    }
+    return fd;
   }
   strcpy(addr.sun_path, path);
   auto bound = [&](int fd) { return bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0; };

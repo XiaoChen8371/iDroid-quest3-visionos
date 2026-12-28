@@ -1847,13 +1847,14 @@ void probe_tick() {
   if (g_probes_on && (g_nprobes || g_npokes) && g_probe_traps.fetch_add(1) == g_probe_after) probes_arm();
 }
 
-// --poke ADDR=INSN: an instruction written over guest code (experiments before a patch
-// goes into tools/fwprep/cache.go); applied with the probes.
-struct Poke { uint64_t addr; uint32_t insn; };
-Poke g_pokes[16];
+// --poke ADDR[:EXPECTED]=INSN: an instruction written over guest code (experiments before a patch
+// goes into tools/fwprep/cache.go); applied with the probes. When EXPECTED is non-zero, only
+// patches if the mapped page's current 32-bit word matches EXPECTED.
+struct Poke { uint64_t addr; uint32_t insn; uint32_t expected; };
+Poke g_pokes[64];
 int g_npokes = 0;
-void poke_add(uint64_t addr, uint32_t insn) {
-  if (g_npokes < 16) g_pokes[g_npokes++] = {addr, insn};
+void poke_add(uint64_t addr, uint32_t insn, uint32_t expected) {
+  if (g_npokes < 64) g_pokes[g_npokes++] = {addr, insn, expected};
 }
 
 // Do not copy a half-restored instruction or another thread's held flag into a child.
@@ -1868,9 +1869,25 @@ void probes_after_fork() {
 void probes_arm() {
   while (g_probe_busy.test_and_set(std::memory_order_acquire)) asm volatile("yield");
   ReleaseProbe release;
-  for (int k = 0; k < g_npokes; ++k)
-    logf("ikernel: poke %#llx = %#x: %s", (unsigned long long)g_pokes[k].addr, g_pokes[k].insn,
-         poke(g_pokes[k].addr, g_pokes[k].insn) ? "done" : "cannot write");
+  for (int k = 0; k < g_npokes; ++k) {
+    const Poke& p = g_pokes[k];
+    if (p.expected != 0) {
+      uint32_t cur = 0;
+      struct iovec local_iov{&cur, sizeof(cur)};
+      struct iovec remote_iov{reinterpret_cast<void*>(p.addr), sizeof(cur)};
+      if (process_vm_readv(getpid(), &local_iov, 1, &remote_iov, 1, 0) != static_cast<ssize_t>(sizeof(cur))) {
+        logf("ikernel: poke %#llx skipped (unreadable)", (unsigned long long)p.addr);
+        continue;
+      }
+      if (cur != p.expected) {
+        logf("ikernel: poke %#llx skipped (cur %#x != expect %#x)",
+             (unsigned long long)p.addr, cur, p.expected);
+        continue;
+      }
+    }
+    logf("ikernel: poke %#llx = %#x: %s", (unsigned long long)p.addr, p.insn,
+         poke(p.addr, p.insn) ? "done" : "cannot write");
+  }
   for (int k = 0; k < g_nprobes; ++k) {
     Probe& p = g_probes[k];
     memcpy(&p.orig, reinterpret_cast<void*>(p.addr), 4);
